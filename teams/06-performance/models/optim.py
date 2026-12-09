@@ -3,8 +3,9 @@
   build_optimizer(model, ocfg) -> Optimizers: zero_grad(), step(scaler=None), unscale(scaler), flops(), set_lr(...),
   state_dict(), load_state_dict(), and .named = [(region name, torch optimizer)]. ocfg = cfg["optim"].
 
-Muon takes the 2D block weights (routers included); AdamW takes the embedding parameters (KE projection too), head,
-norm gains and biases. Weight decay applies to AdamW matrices only. A parameter with grad=None is skipped.
+The hybrid builders assign every trainable 2D parameter to Muon (including embeddings, projections, routers and
+the head), with zero Muon weight decay. AdamW takes the remaining trainable parameters (0D/1D: biases, norm gains)
+with configured weight_decay. The pure AdamW option retains its matrix-only decay policy. A parameter with grad=None is skipped.
 muon: momentum 0.95 nesterov, NS5 (3.4445, -4.7750, 2.0315) in bf16 (fp32 without bf16), scaled by
 max(1, rows / cols) ** 0.5. muon_impl loop | batched (same-shaped matrices stacked); adamw_impl loop | foreach.
 flops(): Newton-Schulz FLOPs per step, sum of 5 * (4 m^2 n + 2 m^3), m <= n.
@@ -73,6 +74,26 @@ def zeropower_via_newtonschulz5_batched(G: torch.Tensor, steps: int = 5,
     return X.transpose(1, 2) if transpose else X
 
 
+def idle(p) -> bool:
+    """No update this step: no gradient, or a dense all-zero gradient. dispatch="sorted" gives an expert that got no
+    tokens zeros where "loop" leaves None (moe.py); Muon normalises the update, so a stale momentum buffer would
+    otherwise give that expert a full-size step (#1054, the guard Team 5 added in #919). Momentum stays as it is."""
+    return p.grad is None or (not p.grad.is_sparse and p.grad.count_nonzero() == 0)
+
+
+def live(params) -> list:
+    """The parameters of `params` that are not idle, with one device sync per device (not one per parameter)."""
+    params = [p for p in params if p.grad is not None]
+    dense = [p for p in params if not p.grad.is_sparse]
+    if not dense:
+        return params
+    keep = set()
+    for device in {p.grad.device for p in dense}:                   # one sync per device
+        on = [p for p in dense if p.grad.device == device]
+        keep |= {id(p) for p, flag in zip(on, torch.stack([p.grad.ne(0).any() for p in on]).tolist()) if flag}
+    return [p for p in params if p.grad.is_sparse or id(p) in keep]
+
+
 class Muon(torch.optim.Optimizer):
     """Nesterov momentum, then the Newton-Schulz orthogonalised update scaled by max(1, rows / cols) ** 0.5."""
 
@@ -85,7 +106,7 @@ class Muon(torch.optim.Optimizer):
 
     @staticmethod
     def _update_one(p, group, state):
-        if p.grad is None:
+        if idle(p):
             return
         if "buf" not in state:
             state["buf"] = torch.zeros_like(p.grad)
@@ -128,10 +149,9 @@ class Muon(torch.optim.Optimizer):
             # Same-shaped matrices share one batched NS chain. Group by device and dtype as
             # well as shape so the stack operation is always valid for general callers.
             by_shape = {}
-            for p in group["params"]:
-                if p.grad is not None:
-                    key = (tuple(p.shape), p.device, p.dtype)
-                    by_shape.setdefault(key, []).append(p)
+            for p in live(group["params"]):
+                key = (tuple(p.shape), p.device, p.dtype)
+                by_shape.setdefault(key, []).append(p)
             for params in by_shape.values():
                 self._update_batched(params, group)
 
@@ -164,8 +184,9 @@ class MuonAdamW(torch.optim.Optimizer):
 
     @staticmethod
     def _muon_step(p, grad, state, group):
-        if not state:
+        if "momentum_buffer" not in state:
             state["momentum_buffer"] = torch.zeros_like(p)
+        if "second_momentum_buffer" not in state:
             rows, cols = p.shape
             state_shape = (rows, 1) if rows >= cols else (1, cols)
             state["second_momentum_buffer"] = torch.zeros(state_shape, device=p.device, dtype=p.dtype)
@@ -218,8 +239,9 @@ class MuonAdamW(torch.optim.Optimizer):
         decay terms are skipped when weight_decay is 0. Same math; rounding differs slightly from the loop."""
         rows, cols = params[0].shape
         for p, state in zip(params, states):
-            if not state:
+            if "momentum_buffer" not in state:
                 state["momentum_buffer"] = torch.zeros_like(p)
+            if "second_momentum_buffer" not in state:
                 state_shape = (rows, 1) if rows >= cols else (1, cols)
                 state["second_momentum_buffer"] = torch.zeros(state_shape, device=p.device, dtype=p.dtype)
         momentum = group["momentum"]
@@ -292,10 +314,11 @@ class MuonAdamW(torch.optim.Optimizer):
         torch._foreach_addcdiv_(params, torch._foreach_div(exp_avgs, 1 - beta1 ** step), denom, value=-group["lr"])
 
     @staticmethod
-    def _buckets(params, states, key):
-        """Parameters with a gradient, grouped so each bucket can be stacked or passed to one _foreach op."""
+    def _buckets(params, states, key, skip_zero=False):
+        """Parameters with a gradient, grouped so each bucket can be stacked or passed to one _foreach op.
+        skip_zero (the Muon groups): an all-zero gradient counts as no gradient (idle())."""
         buckets = {}
-        for p in params:
+        for p in (live(params) if skip_zero else params):
             if p.grad is not None:
                 buckets.setdefault(key(p, states[p]), []).append(p)
         return buckets.values()
@@ -313,7 +336,7 @@ class MuonAdamW(torch.optim.Optimizer):
                 impl = group.get("impl", "loop")
                 if kind == "muon" and impl == "batched":
                     for ps in self._buckets(group["params"], self.state,
-                                            lambda p, s: (tuple(p.shape), p.device, p.dtype)):
+                                            lambda p, s: (tuple(p.shape), p.device, p.dtype), skip_zero=True):
                         with region("opt.muon.ns", 3):
                             self._muon_step_batched(ps, [self.state[p] for p in ps], group)
                     continue
@@ -328,7 +351,7 @@ class MuonAdamW(torch.optim.Optimizer):
                                 self._adamw_step(p, p.grad, self.state[p], group)
                     continue
                 for p in group["params"]:
-                    if p.grad is None:
+                    if p.grad is None or (kind == "muon" and idle(p)):
                         continue
                     if kind == "muon":
                         with region("opt.muon.ns", 3):
@@ -417,7 +440,8 @@ class Optimizers:
 
 
 def build_optimizer(model, ocfg: dict):
-    """Optimizers for cfg["optim"]: 2D block weights to Muon, the rest to AdamW (everything to AdamW for adamw)."""
+    """Optimizers for cfg["optim"]: all trainable 2D tensors to Muon with zero decay,
+    0D/1D tensors to AdamW with configured weight_decay. Raises on dim > 2 (G5 #913)."""
     named_params = [(n, p) for n, p in model.named_parameters() if p.requires_grad]
     params = [p for _, p in named_params]
     fused = params[0].is_cuda
@@ -441,42 +465,52 @@ def build_optimizer(model, ocfg: dict):
         adamw_impl = ocfg.get("adamw_impl", "loop")
         if adamw_impl not in ("loop", "foreach"):
             raise ValueError(f"optim.adamw_impl={adamw_impl!r}: loop | foreach")
-        # 2D block weights go to Muon; embeddings, head, norms and biases to AdamW
-        muon_params = [p for n, p in named_params
-                       if p.dim() == 2 and n.startswith("blocks.") and n.endswith(".weight")]
+        # Group by shape, independent of module names; named_parameters deduplicates tied weights.
+        unsupported = [n for n, p in named_params if p.dim() > 2]
+        if unsupported:
+            raise ValueError(
+                "Muon supports only 2D matrices and 0D/1D AdamW parameters: " + str(unsupported)
+            )
+        muon_params = [p for _, p in named_params if p.dim() == 2]
         muon_ids = {id(p) for p in muon_params}
-        adamw_params = [(n, p) for n, p in named_params if id(p) not in muon_ids]
+        adamw_params = [p for _, p in named_params if id(p) not in muon_ids]
         groups = []
         if muon_params:
             groups.append({
                 "params": muon_params, "kind": "muon", "lr": ocfg["muon_lr"],
                 "momentum": 0.95, "beta2": 0.95, "ns_steps": 5,
-                "weight_decay": ocfg["weight_decay"], "impl": ocfg.get("muon_impl", "loop"),
+                "weight_decay": 0.0, "impl": ocfg.get("muon_impl", "loop"),
             })
-        decay, no_decay = [], []
-        for name, p in adamw_params:
-            (decay if p.ndim >= 2 and not name.endswith(".bias") else no_decay).append(p)
-        if decay:
-            groups.append({"params": decay, "kind": "adamw", "lr": ocfg["lr"],
+        if adamw_params:
+            groups.append({"params": adamw_params, "kind": "adamw", "lr": ocfg["lr"],
                            "betas": (0.9, 0.95), "eps": 1e-8,
                            "weight_decay": ocfg["weight_decay"], "impl": adamw_impl})
-        if no_decay:
-            groups.append({"params": no_decay, "kind": "adamw", "lr": ocfg["lr"],
-                           "betas": (0.9, 0.95), "eps": 1e-8, "weight_decay": 0.0, "impl": adamw_impl})
         return Optimizers([("opt.polar_muon_adamw", MuonAdamW(groups))])
     if ocfg["name"] == "muon":
-        if "muon_params" in ocfg and ocfg["muon_params"] != "hidden":
-            raise ValueError("Remove optim.muon_params: embeddings and head must use AdamW")
+        if "muon_params" in ocfg:
+            raise ValueError("Remove optim.muon_params: every trainable 2D parameter must use Muon")
+        unsupported = [n for n, p in named_params if p.dim() > 2]
+        if unsupported:
+            raise ValueError(
+                "Muon supports only 2D matrices and 0D/1D AdamW parameters: " + str(unsupported)
+            )
+
+        no_head = bool(ocfg.get("muon_no_head", False))
 
         def use_muon(name, p):
-            return p.dim() == 2 and name.startswith("blocks.") and name.endswith(".weight")
+            if no_head and name == "head.weight":
+                return False
+            return p.dim() == 2
         two_d = [p for n, p in named_params if use_muon(n, p)]
-        rest = [(n, p) for n, p in named_params if not use_muon(n, p)]
+        rest = [p for n, p in named_params if not use_muon(n, p)]
         named = []
         if two_d:
-            named.append(("opt.muon", Muon(two_d, lr=ocfg["muon_lr"], weight_decay=ocfg["weight_decay"],
+            named.append(("opt.muon", Muon(two_d, lr=ocfg["muon_lr"], weight_decay=0.0,
                                             impl=ocfg.get("muon_impl", "loop"))))
         if rest:
-            named.append(("opt.adamw", adamw(rest)))
+            named.append(("opt.adamw", torch.optim.AdamW(
+                [{"params": rest, "weight_decay": ocfg["weight_decay"]}],
+                lr=ocfg["lr"], betas=(0.9, 0.95), fused=fused,
+            )))
         return Optimizers(named)
     raise ValueError(f"optim.name={ocfg['name']!r}: adamw | muon | polar_muon_adamw")

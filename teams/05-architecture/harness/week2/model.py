@@ -9,6 +9,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .arch_arms import DepthMix, NGramMemory
+
 
 def codec(rows, lengths):
     """Independent dense FP32 reference; same unbiased-std convention as G4."""
@@ -25,6 +27,30 @@ def codec(rows, lengths):
     out.scatter_(1, indices, source)
     centered = out - out.mean(-1, keepdim=True)
     return centered / (centered.std(-1, keepdim=True, correction=1) + 1e-6)
+
+
+
+PACKED_QUERY_BLOCK = 2048      # V2-LD-008: query rows per block; the mask is B x 1 x block x T, never B x 1 x T x T
+PACKED_MAX_T = 65536           # a packed row longer than this is refused until a long-context profile is qualified (memory, dispatch, throughput)
+
+
+def packed_sdpa(q, k, v, doc_ids, enable_gqa=False, block=None):
+    """Exact causal, document-isolated attention for packed rows. Keys after a query block's last row are never
+    visible, so each block of queries is masked against keys [0, block end) only: peak mask memory is B x block x T
+    bool, not B x T x T. The result equals the dense T x T mask (test_packed_sdpa_blocked.py)."""
+    t = q.shape[2]
+    if t > PACKED_MAX_T:
+        raise ValueError(f"packed attention row length {t} is above PACKED_MAX_T={PACKED_MAX_T}: this profile is not qualified "
+                         "(V2-LD-008); qualify its memory, kernel dispatch and throughput, then raise the limit on purpose")
+    block = block or PACKED_QUERY_BLOCK
+    outs = []
+    for s in range(0, t, block):
+        e = min(s + block, t)
+        rows = torch.arange(s, e, device=q.device)[:, None]
+        cols = torch.arange(0, e, device=q.device)[None, :]
+        allowed = (cols <= rows)[None, None] & (doc_ids[:, None, s:e, None] == doc_ids[:, None, None, :e])
+        outs.append(F.scaled_dot_product_attention(q[:, :, s:e], k[:, :, :e], v[:, :, :e], attn_mask=allowed, enable_gqa=enable_gqa))
+    return torch.cat(outs, dim=2)
 
 
 class KE2(nn.Module):
@@ -108,6 +134,16 @@ class GQA(nn.Module):
             if self.local and m.get("attn_sink", False)
             else None
         )
+        # T4 proposal (#893): QK-norm, an RMS norm on each head's query and key before RoPE (Wortsman et al. 2023;
+        # OLMo 2).
+        qk = m.get("qk_norm")
+        self.q_norm = RMSNorm(self.d, m.get("norm_eps", 1e-5)) if qk else None
+        self.k_norm = RMSNorm(self.d, m.get("norm_eps", 1e-5)) if qk else None
+        # SCREEN ONLY (TSAI's review of #893): model.track_attn_scores records the largest attention score per
+        # layer on the eager path. It reads the value back to the host in every layer, which syncs the device each
+        # step, so it is off by default and the trainer refuses it outside smoke runs.
+        self.track_scores = bool(m.get("track_attn_scores", False))
+        self.max_score = None
         self.gate = None
         if m.get("attn_gate", False):
             required = ["attn_gate_input", "attn_gate_bias", "attn_gate_init"]
@@ -125,6 +161,8 @@ class GQA(nn.Module):
                 raise ValueError("Invalid gate initialization")
 
     def rotary(self, x, pos_ids=None):
+        if self.rotary_dim == 0:
+            return x  # position-free: attention sees order only through the causal mask
         # One window per document; position offset zero for each independent window.
         # Packed rows pass pos_ids [B, T], which restart at 0 for each window in the row.
         inv = self.theta ** (
@@ -158,18 +196,17 @@ class GQA(nn.Module):
     def forward(self, x, residual=None, segments=None):
         b, t, w = x.shape
         doc_ids, pos_ids = segments if segments is not None else (None, None)
-        q = self.rotary(self.q(x).view(b, t, self.nh, self.d).transpose(1, 2), pos_ids)
-        k = self.rotary(self.k(x).view(b, t, self.nkv, self.d).transpose(1, 2), pos_ids)
+        q = self.q(x).view(b, t, self.nh, self.d).transpose(1, 2)
+        k = self.k(x).view(b, t, self.nkv, self.d).transpose(1, 2)
+        if self.q_norm is not None:
+            q, k = self.q_norm(q), self.k_norm(k)
+        q, k = self.rotary(q, pos_ids), self.rotary(k, pos_ids)
         v = self.v(x).view(b, t, self.nkv, self.d).transpose(1, 2)
         if segments is not None and self.sdpa:
             # Packed rows on SDPA: pass the causal document mask (True = may attend) explicitly.
             # A custom mask rules out the flash kernel, so PyTorch picks another fused kernel or
             # the math path; the speed is measured in lab5/packed_rows/measure_attention.py.
-            causal = torch.ones(t, t, dtype=torch.bool, device=q.device).tril()
-            allowed = causal & (doc_ids[:, None, :, None] == doc_ids[:, None, None, :])
-            heads = F.scaled_dot_product_attention(
-                q, k, v, attn_mask=allowed, enable_gqa=self.nh != self.nkv
-            )
+            heads = packed_sdpa(q, k, v, doc_ids, enable_gqa=self.nh != self.nkv)
         elif segments is not None:
             heads = self.eager_attention(q, k, v, doc_ids)
         elif self.sdpa:
@@ -203,6 +240,9 @@ class GQA(nn.Module):
         if doc_ids is not None:
             mask = mask & (doc_ids[:, None, :, None] == doc_ids[:, None, None, :])
         logits = logits.masked_fill(~mask, float("-inf"))
+        if self.track_scores and self.training:
+            score = float(logits.detach().max())
+            self.max_score = score if self.max_score is None else max(self.max_score, score)
         # A disabled (-inf) sink takes the exact legacy softmax path. This also
         # avoids changing reduction shape in the equivalence regression test.
         if self.sink is not None and not bool(torch.isneginf(self.sink).all()):
@@ -225,6 +265,8 @@ class SwiGLU(nn.Module):
 
 
 class MoE(nn.Module):
+    DRIFT_SAMPLE = 4096  # router inputs kept per layer for the A8 drift log
+
     def __init__(self, m):
         super().__init__()
         w = m["n_embd"]
@@ -252,6 +294,10 @@ class MoE(nn.Module):
         # An expert that no token chose is then not in the graph, so its router row gets an exactly-zero gradient
         # instead of rounding-level noise (about 1e-8 of the largest row), and Muon's exact idle-row mask can find it.
         self.gate_over_chosen = bool(cfg.get("gate_over_chosen") or False)
+        # A8 router-drift log (#1093): when on, the last training forward keeps up to DRIFT_SAMPLE router inputs
+        # (detached), so the trainer can measure std(x . (W_new - W_old)) after the optimizer step.
+        self.drift_inputs = None
+        self.keep_drift_inputs = False
         # Loss-free balancer (Session 14). A buffer, not a parameter: it is added only when choosing
         # the experts. It is not part of the gate that multiplies the expert output.
         self.register_buffer("router_bias", torch.zeros(cfg["num_experts"]))
@@ -260,7 +306,7 @@ class MoE(nn.Module):
             SwiGLU(w, h, cfg["bias"]) for _ in range(cfg["num_experts"])
         )
         self.shared = nn.ModuleList(
-            SwiGLU(w, h, cfg["bias"]) for _ in range(cfg["num_shared"])
+            SwiGLU(w, cfg.get("shared_ffn_hidden", h), cfg["bias"]) for _ in range(cfg["num_shared"])
         )
 
     def _load_from_state_dict(self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs):
@@ -277,6 +323,9 @@ class MoE(nn.Module):
         shape = x.shape
         flat = x.reshape(-1, shape[-1])
         active = valid.reshape(-1)
+        if self.keep_drift_inputs and self.training:
+            real = flat[active].detach()
+            self.drift_inputs = real[: self.DRIFT_SAMPLE].float().clone()
         with torch.autocast(device_type=x.device.type, enabled=False):
             logits = F.linear(flat.float(), self.router.weight.float())
             scores = logits.softmax(-1)
@@ -364,6 +413,32 @@ class Block(nn.Module):
         return x + self.moe(self.n2(x), valid)
 
 
+class SharedMTPBlock(nn.Module):
+    """Team 4 design task 4 (Lab 5): a multi-token-prediction block that shares the model's output head.
+
+    model.mtp_mode "shared_block": instead of a second V x width matrix (about 50M parameters at width 384), one
+    extra pre-norm block (attention plus a dense SwiGLU of the expert width (moe.ffn_hidden)) reads the final
+    hidden states and the shared head scores the second-next token. The head is held without registering it, so
+    its parameters appear once in the checkpoint (under head.*), and the trainer's MTP loss (train_week2.py,
+    ntp + mtp_weight * mtp) is unchanged. The shared KAS head draws its own vocabulary-dropout mask in this call
+    (a second draw per step)."""
+
+    def __init__(self, m, head):
+        super().__init__()
+        w = m["n_embd"]
+        object.__setattr__(self, "head_ref", head)
+        self.n1 = RMSNorm(w, m["norm_eps"])
+        self.attn = GQA(m, m["n_layer"] - 1)  # the last layer's attention pattern (global unless the arm says L)
+        self.n2 = RMSNorm(w, m["norm_eps"])
+        self.ffn = SwiGLU(w, m["moe"]["ffn_hidden"])
+        self.n3 = RMSNorm(w, m["norm_eps"])
+
+    def forward(self, h, segments=None):
+        x = h + self.attn(self.n1(h), residual=h, segments=segments)
+        x = x + self.ffn(self.n2(x))
+        return self.head_ref(self.n3(x))
+
+
 class LanguageModel(nn.Module):
     def __init__(self, m, rows, lengths):
         super().__init__()
@@ -378,18 +453,33 @@ class LanguageModel(nn.Module):
         else:
             self.embedding = KE2(rows, lengths, m["n_embd"])
         self.blocks = nn.ModuleList(Block(m, i) for i in range(m["n_layer"]))
+        # Team 4 design task 4 (Lab 5): attention across earlier layers' outputs, off unless model.cross_layer is "dwa".
+        self.depth_mix = DepthMix(m["n_layer"]) if m.get("cross_layer") == "dwa" else None
         self.norm = RMSNorm(m["n_embd"], m["norm_eps"])
+        mtp_mode = m.get("mtp_mode", "linear")
+        # Linear MTP head first, as before, so the baseline's initialisation order (and RNG draws) is unchanged.
         self.mtp_head = (
-            nn.Linear(m["n_embd"], m["vocab_size"], bias=False) if m["mtp"] else None
+            nn.Linear(m["n_embd"], m["vocab_size"], bias=False) if m["mtp"] and mtp_mode == "linear" else None
         )
         if kas:
-            self.head = KASHead(rows, lengths, m["n_embd"], self.codec)
+            self.head = KASHead(rows, lengths, m["n_embd"], self.codec, tok_dropout=m.get("kas_tok_dropout", 0.05))
             self.prior_identity = initialize_prior(self.head, m.get("kas_prior", {}))
         else:
             self.head = nn.Linear(m["n_embd"], m["vocab_size"], bias=False)
+        # Team 4 design task 4 (Lab 5): the shared MTP block reuses self.head, so it is built after the head.
+        if m["mtp"] and mtp_mode == "shared_block":
+            self.mtp_head = SharedMTPBlock(m, self.head)
+        # Team 4 design task 4 (Lab 5): n-gram memory on the input side, off unless model.ngram_memory is set. Built last,
+        # although it acts first in hidden(): its table and projection draw from the RNG, so building it earlier
+        # would give every later module (blocks, norm, head) different initial values than the base at the same seed.
+        g = m.get("ngram_memory")
+        self.ngram = NGramMemory(g["n"], g["buckets"], g["dim"], m["n_embd"]) if g else None
 
     def hidden(self, ids, valid, segments=None):
-        return self.hidden_from_embeddings(self.embedding(ids), valid, segments)
+        x = self.embedding(ids)
+        if self.ngram is not None:
+            x = x + self.ngram(ids, None if segments is None else segments[0])
+        return self.hidden_from_embeddings(x, valid, segments)
 
     def hidden_from_embeddings(self, x, valid, segments=None):
         """Run the normal stack on caller-supplied [B, T, n_embd] inputs.
@@ -397,24 +487,70 @@ class LanguageModel(nn.Module):
         Recipe code owns any embedding aggregation and its validity mask. This
         path applies no additional embedding lookup or aggregation. Positions
         retain the stack's existing RoPE treatment at the supplied sequence length.
+        With model.cross_layer "dwa" every block reads a learned mix of all earlier outputs (Team 4 design task 4).
         """
-        for block in self.blocks:
-            x = block(x, valid) if segments is None else block(x, valid, segments)
-        return self.norm(x)
+        if self.depth_mix is None:
+            for block in self.blocks:
+                x = block(x, valid) if segments is None else block(x, valid, segments)
+            return self.norm(x)
+        outputs = [x]
+        for i, block in enumerate(self.blocks, start=1):
+            x_in = self.depth_mix(outputs, i)
+            outputs.append(block(x_in, valid) if segments is None else block(x_in, valid, segments))
+        return self.norm(self.depth_mix(outputs, len(self.blocks) + 1))
 
     def forward(self, ids, valid, return_mtp=False, segments=None):
         h = self.hidden(ids, valid, segments)
         logits = self.head(h)
-        return (
-            (logits, self.mtp_head(h) if self.mtp_head is not None else None)
-            if return_mtp
-            else logits
-        )
+        if not return_mtp:
+            return logits
+        if self.mtp_head is None:
+            return logits, None
+        if isinstance(self.mtp_head, SharedMTPBlock):
+            return logits, self.mtp_head(h, segments)
+        return logits, self.mtp_head(h)
+
+    def start_router_drift(self):
+        """A8 (#1093): keep each layer's router inputs from the next training forward and its router weights now."""
+        snap = []
+        for b in self.blocks:
+            moe = getattr(b, "moe", None)
+            if moe is None:
+                snap.append(None)
+                continue
+            moe.keep_drift_inputs, moe.drift_inputs = True, None
+            snap.append(moe.router.weight.detach().float().clone())
+        return snap
+
+    def finish_router_drift(self, before):
+        """Per layer, std of the router-logit change x . (W_after - W_before) over the kept inputs (None where no MoE
+        or no inputs). Called after the optimizer step, with what start_router_drift returned."""
+        out = []
+        for b, w0 in zip(self.blocks, before):
+            moe = getattr(b, "moe", None)
+            if moe is None or w0 is None or moe.drift_inputs is None or moe.drift_inputs.numel() == 0:
+                out.append(None)
+            else:
+                change = moe.drift_inputs @ (moe.router.weight.detach().float() - w0).t()
+                out.append(float(change.std()))
+            if moe is not None:
+                moe.keep_drift_inputs, moe.drift_inputs = False, None
+        return out
 
     def start_expert_load(self):
         for block in self.blocks:
             moe = block.moe
             moe.expert_load = moe.router.weight.new_zeros(len(moe.experts), dtype=torch.long)
+
+    def attention_max_scores(self):
+        """T4 QK-norm screen (#893): the largest attention score per layer in the last training forward (eager
+        attention; None where not recorded), or None when model.track_attn_scores is off (screen-only switch)."""
+        if not any(b.attn.track_scores for b in self.blocks):
+            return None
+        scores = [b.attn.max_score for b in self.blocks]
+        for b in self.blocks:
+            b.attn.max_score = None  # the next step records afresh
+        return scores
 
     def finish_expert_load(self):
         counts = []

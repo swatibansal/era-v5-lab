@@ -45,6 +45,13 @@ GPU-run options (config `train.*`, all optional):
                    max_pending: 3}. Every `every` steps (and at the last step) the learner and the rollout copy are written
                    to dir for Team 9's mini-benchmark, which a separate evaluation job runs; score files that have arrived
                    are judged (rollout_check.py). action stop ends the run after a worse verdict (exit code 4, stays stopped)
+    lora           {r: 4, alpha: 8.0}: LoRA as the RL method, with the SFT bench's own code (sft/bench/train.py
+                   apply_method "lora": every q/k/v/o/gate/up/down_proj nn.Linear wrapped, B = 0 so step 0 equals the base
+                   model). Only lora_A / lora_B train; the sampler (vLLM) gets the merged W + (alpha / r) B A under the Hugging
+                   Face weight names. Hugging Face models only (kind hf or tiny_olmoe); not with dt, trainable patterns
+                   or sampler quant (which would quantize the base weights and drop the adapter). With the vLLM sampler
+                   each step logs lora_sync_retained (the share of the update the bf16 merge keeps; on a bf16
+                   checkpoint a small update rounds back to W) and warns once below min_retained (default 0.5)
     fp32_master    default true: trainable weights in fp32 under bf16 autocast (policy.use_fp32_master)
     autocast       bf16 | unset (default): force bf16 autocast for the policy's forward. Needed for a G5 checkpoint,
                    which is stored in fp32 (fp32_master then converts nothing and the run would be all-fp32)
@@ -101,7 +108,9 @@ import collections
 import contextlib
 import copy
 import hashlib
+import itertools
 import json
+import math
 import os
 import random
 import threading
@@ -118,9 +127,14 @@ from torch import no_grad  # decorator without a dot: pr-guard reads '+@a.b' as 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
+import capability_gate  # noqa: E402
 import grpo  # noqa: E402
+import rl_guards  # noqa: E402
 import heldout  # noqa: E402
+import lora_sync_guard  # noqa: E402
+import exposure_guard  # noqa: E402
 import quant_objective  # noqa: E402
+import retry_ledger  # noqa: E402
 import quant_rollout  # noqa: E402
 import rollout  # noqa: E402
 import rollout_check  # noqa: E402
@@ -132,6 +146,11 @@ from policy import HFPolicy, completion_logprobs, hf_policy, module_policy, use_
 TEAM5_HARNESS = HERE.parents[1] / "05-architecture" / "harness"
 DECOUPLED_V1 = "decoupled_objective_v1"  # quant_objective.decoupled_objective_v1_terms (#204) in objective_v1's trainer
 TRAIN_ALGOS = grpo.ALL_ALGOS + (DECOUPLED_V1,)
+MUON_LR_STALL_WARN_AT = 2e-5  # Studies 24-25: 1e-5 muon_lr stalled while 1e-4..3e-4 learned and 1e-3 collapsed syntax
+
+
+class MuonLRScaleWarning(UserWarning):
+    """optimizer='hybrid_muon'/'muon' with muon_lr omitted or left at an AdamW-scale value (<= 2e-5)."""
 
 
 # --- building the model and the task --------------------------------------------------------------
@@ -140,9 +159,16 @@ def stop_id(tok, mcfg: dict) -> int | None:
     """The token that ends a rollout: model.stop_token when set (e.g. "<|im_end|>", the end of a G10 ChatML turn, which
     SmolLM2's tokenizer does not use as its eos), else the tokenizer's eos; None with stop_at_eos: false."""
     if tok is None or not mcfg.get("stop_at_eos", True):
-        if mcfg.get("stop_token"):
+        if mcfg.get("stop_token") or mcfg.get("stop_token_id") is not None:
             raise ValueError("model.stop_token needs a tokenizer and stop_at_eos: true")
         return None
+    sid = mcfg.get("stop_token_id")
+    if sid is not None:  # the id itself, for a unit encoder that cannot encode a marker string to one id (the final dictionary)
+        if mcfg.get("stop_token") is not None:
+            raise ValueError("set model.stop_token or model.stop_token_id, not both")
+        if isinstance(sid, bool) or not isinstance(sid, int) or sid < 0:
+            raise TypeError("model.stop_token_id must be a non-negative integer")
+        return sid
     name = mcfg.get("stop_token")
     if name is None:
         return tok.eos_token_id
@@ -154,6 +180,15 @@ def stop_id(tok, mcfg: dict) -> int | None:
     return ids[0]
 
 
+def stop_below_head(sid: int | None, model) -> int | None:
+    """A stop id at or past the loaded model's head width can never be sampled, so the run would never stop: refused at
+    launch. A model without an output-embedding accessor (a loader stand-in) is not checked."""
+    head = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else None
+    if sid is not None and head is not None and sid >= int(head.weight.shape[0]):
+        raise ValueError(f"model.stop_token_id {sid} is not below the model's head width {int(head.weight.shape[0])}")
+    return sid
+
+
 def build_model(mcfg: dict, device: str):
     kind = mcfg["kind"]
     if kind == "tiny_olmoe":
@@ -163,14 +198,25 @@ def build_model(mcfg: dict, device: str):
     if kind == "hf":
         from transformers import AutoModelForCausalLM, AutoTokenizer  # noqa: PLC0415
         dtype = getattr(torch, mcfg.get("dtype", "float32"))
-        model = AutoModelForCausalLM.from_pretrained(mcfg["path"], dtype=dtype, local_files_only=True)
+        # V3-PT-009: a local snapshot directory (its files are hashed into the protocol identity), or a Hub id with an IMMUTABLE revision
+        # (40-hex commit) that reaches both loaders; a Hub alias (no revision, or a branch name) is mutable and is refused before any load.
+        local = os.path.isdir(str(mcfg["path"]))
+        rev = mcfg.get("revision")
+        if not local and not (isinstance(rev, str) and re.fullmatch(r"[0-9a-f]{40}", rev)):
+            raise ValueError(f"model.path {mcfg['path']!r} is not a local snapshot directory: a Hub model needs model.revision as a 40-hex commit "
+                             f"(got {rev!r}); a branch or alias would resolve mutable cached files")
+        extra = {} if local else {"revision": rev}
+        model = AutoModelForCausalLM.from_pretrained(mcfg["path"], dtype=dtype, local_files_only=True, **extra)
+        resolved = getattr(getattr(model, "config", None), "_commit_hash", None)
+        if not local and resolved is not None and resolved != rev:
+            raise ValueError(f"the loaded snapshot resolved to {resolved}, not the declared model.revision {rev}")
         try:
-            tok = AutoTokenizer.from_pretrained(mcfg["path"], local_files_only=True)
+            tok = AutoTokenizer.from_pretrained(mcfg["path"], local_files_only=True, **extra)
         except (OSError, ValueError):
             tok = None  # the toy task needs no tokenizer
         if mcfg.get("gradient_checkpointing"):
             model.gradient_checkpointing_enable()
-        return hf_policy(model, stop_id(tok, mcfg), device), tok
+        return hf_policy(model, stop_below_head(stop_id(tok, mcfg), model), device), tok
     if kind == "team5":
         import numpy as np  # noqa: PLC0415
         sys.path.insert(0, str(TEAM5_HARNESS))
@@ -181,9 +227,17 @@ def build_model(mcfg: dict, device: str):
         moe = mcfg.get("overrides", {}).pop("moe", {}) if mcfg.get("overrides") else {}
         spec.update(mcfg.get("overrides", {}))
         spec["moe"].update(moe)
-        rng = np.random.default_rng(mcfg.get("ke2_seed", 7))  # stand-in KE2 code table until Team 5's model lands
-        rows = rng.integers(0, 256, (spec["vocab_size"], 4), dtype=np.uint8)
-        lengths = rng.integers(1, 5, spec["vocab_size"], dtype=np.int16)
+        if mcfg.get("ke_table") == "init_state":
+            # the real code table is in the checkpoint (embedding.rows / embedding.lengths): build a placeholder of its
+            # shape, which the strict init_state load then replaces (a missing key fails that load)
+            if not mcfg.get("init_state"):
+                raise ValueError("model.ke_table init_state needs model.init_state (the file that holds the code table)")
+            rows = np.zeros((spec["vocab_size"], int(spec["ke_max_pos"])), dtype=np.uint8)
+            lengths = np.ones(spec["vocab_size"], dtype=np.int64)
+        else:
+            rng = np.random.default_rng(mcfg.get("ke2_seed", 7))  # stand-in KE2 code table until Team 5's model lands
+            rows = rng.integers(0, 256, (spec["vocab_size"], 4), dtype=np.uint8)
+            lengths = rng.integers(1, 5, spec["vocab_size"], dtype=np.int16)
         policy = module_policy(LanguageModel(spec, rows, lengths), None, device, split_head=True)
         policy.model_spec = spec  # train.rollout_check writes it beside the weights
         return policy, None
@@ -255,14 +309,15 @@ def math_task(tcfg: dict, tokenizer):
 
 def stdio_task(tcfg: dict, tokenizer, pool=None):
     """stdin/stdout program tasks (rl-data/build.py records, e.g. RL data v1 code_contests) scored by
-    rl-data/stdio_check.py (Docker, or G10_STDIO_RUNNER=local where Docker is absent, e.g. Modal).
+    rl-data/stdio_check.py in Docker only (require_docker_runner refuses G10_STDIO_RUNNER=local and local_unisolated).
 
     task: {kind: stdio, tasks: <jsonl>, train_ids: <file>, heldout_ids: <file>}
-    require_verifier runs known-answer checks and treats runner failures as errors for the job.
+    The known-answer preflight and the runner-failure errors are always on (an infrastructure outcome is never a reward).
     The prompt is the record's human-written statement as the user message. No instruction text is added: the team
     has not written one, and assistant-written text may not become RL prompts (TSAI 3 Nov rule).
     """
     import importlib.util  # noqa: PLC0415
+    require_docker_runner()
     if tokenizer is None:
         raise ValueError("stdio tasks need model.kind hf (a tokenizer)")
     spec = importlib.util.spec_from_file_location("g10_stdio_check", HERE.parent / "rl-data" / "stdio_check.py")
@@ -282,16 +337,18 @@ def stdio_task(tcfg: dict, tokenizer, pool=None):
         return [(i, by_id[i]["statement"]) for i in ids]
 
     reasons, lock = collections.Counter(), threading.Lock()
-    require_verifier = bool(tcfg.get("require_verifier", False))
+    if tcfg.get("require_verifier", True) is not True:  # known-answer preflight and runner-failure errors are not optional (audit PT-015)
+        raise ValueError("task.require_verifier cannot be turned off: an infrastructure failure must never be scored as a wrong answer")
+    require_verifier = True
 
     def score_stdio(samples):
         results = pool.score(samples) if pool is not None else [sc.score(record, text) for record, text in samples]
-        buckets = [reason_bucket(result) for result in results]
+        buckets = [reason_bucket(result, text) for result, (_, text) in zip(results, samples)]
         if require_verifier:
             for result, bucket in zip(results, buckets):
-                # "timeout on a test" is a candidate timeout; "timeout" is the outer runner deadline.
-                if bucket == "runner_failure" or result.get("reason") == "timeout":
-                    raise RuntimeError(f"stdio verifier runner failed: {result.get('reason', 'unknown reason')}")
+                # "timeout on a test" is a candidate timeout (a model outcome); exactly "timeout" is the outer runner deadline.
+                if bucket in ("runner_failure", "outer_timeout"):
+                    raise StdioRunnerFailure(f"stdio verifier runner failed: {result.get('reason', 'unknown reason')}")
         return results, buckets
 
     if require_verifier:
@@ -322,20 +379,38 @@ def stdio_task(tcfg: dict, tokenizer, pool=None):
     return task
 
 
-def reason_bucket(r: dict) -> str:
-    """Why a completion scored what it did: separates format failures from wrong programs (observer metric)."""
-    if r.get("reward") == 1:
-        return "pass"
+class StdioRunnerFailure(RuntimeError):
+    """The scorer failed, not the model: the one failure the retry path re-scores (RL-14)."""
+    infrastructure = True
+
+
+_REWARD_MODULE = None
+
+
+def _reward_module():
+    """rl/reward.py (the outcome taxonomy lives there), loaded by path once."""
+    global _REWARD_MODULE
+    if _REWARD_MODULE is None:
+        import importlib.util  # noqa: PLC0415
+        spec = importlib.util.spec_from_file_location("g10_train_reward", HERE.parent / "rl" / "reward.py")
+        _REWARD_MODULE = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(_REWARD_MODULE)
+    return _REWARD_MODULE
+
+
+def reason_bucket(r: dict, output: str | None = None) -> str:
+    """Why a completion scored what it did (observer metric), from rl/reward.py's six-way outcome classifier. The legacy names stay:
+    pass, wrong_answer, runtime_error, timeout, no_code, outer_timeout (the runner's own deadline) and runner_failure (infrastructure);
+    abstain is new and only appears when the actor's text is given."""
+    outcome = _reward_module().classify_outcome(r, output)
     why = str(r.get("reason", ""))
-    if why.startswith("wrong answer"):
-        return "wrong_answer"
-    if why.startswith("timeout"):
-        return "timeout"
-    if why.startswith("error on a test"):
-        return "runtime_error"
-    if "total" not in r and not why.startswith(("runner", "no readable", "output file")):
-        return "no_code"  # extract_code found no program in the completion
-    return "runner_failure"
+    if outcome == "correct":
+        return "pass"
+    if outcome == "infrastructure":
+        return "outer_timeout" if why == "timeout" else "runner_failure"
+    if outcome == "incorrect":
+        return "wrong_answer" if why.startswith("wrong answer") else "runtime_error"
+    return {"timeout": "timeout", "malformed": "no_code", "abstain": "abstain"}[outcome]
 
 
 def pop_reasons(task) -> dict | None:
@@ -371,12 +446,120 @@ def _file_or_value(v):
     return v
 
 
+ALLOW_UNISOLATED_RUNNER_FOR_TESTS = False  # set only by tests that run trusted fixture programs; never in a run
+
+
+def require_docker_runner() -> None:
+    """Rewards from code are checked in Docker only, as the report scripts already insist (eval/stage_*_report.py): any other
+    G10_STDIO_RUNNER (local, local_unisolated) is refused."""
+    if os.environ.get("G10_STDIO_RUNNER", "docker") != "docker" and not ALLOW_UNISOLATED_RUNNER_FOR_TESTS:
+        raise SystemExit("refusing: code must be checked in Docker (G10_STDIO_RUNNER=docker)")
+
+
+def _hash_files(v):
+    """v with every string that names a file replaced by that file's sha256 (recursively through dicts and lists)."""
+    if isinstance(v, dict):
+        return {k: _hash_files(x) for k, x in sorted(v.items())}
+    if isinstance(v, (list, tuple)):
+        return [_hash_files(x) for x in v]
+    return _file_or_value(v)
+
+
+_TOKENIZER_PROBES = ("Hello world", "  two  spaces\n\ttab", "caf\u00e9 / cafe\u0301", "\uff21\uff22\uff23 ABC", "12345 3.14159 1,000",
+                     "def f(x):\n    return x ** 2\n", "\u0915\u094d\u0937\u093f \u0ba4\u0bae\u0bbf\u0bb4\u0bcd \U0001f600", "<|im_end|>")
+
+
+def _tokenizer_serialization(tok) -> str | None:
+    """The tokenizer's own serialisation (normaliser, pre-tokenizer, merges, model, added tokens) when it has one."""
+    for owner in (tok, getattr(tok, "backend_tokenizer", None), getattr(tok, "_tokenizer", None)):
+        fn = getattr(owner, "to_str", None)
+        if callable(fn):
+            try:
+                return hashlib.sha256(str(fn()).encode()).hexdigest()
+            except Exception:  # noqa: BLE001  (a tokenizer whose serialisation fails is identified by its behaviour below)
+                continue
+    return None
+
+
+def _tokenizer_behaviour(tok) -> str | None:
+    """sha256 of the ids the tokenizer actually produces for a fixed battery of strings (normalisation, pre-tokenisation,
+    merges and specials all show up here), for a tokenizer that has no serialisation to hash."""
+    enc = getattr(tok, "encode", None)
+    if not callable(enc):
+        return None
+    out = []
+    for text in _TOKENIZER_PROBES:
+        try:
+            ids = enc(text)
+        except Exception as exc:  # noqa: BLE001
+            ids = f"error:{type(exc).__name__}"
+        out.append([int(i) for i in ids] if not isinstance(ids, str) else ids)
+    return hashlib.sha256(json.dumps(out).encode()).hexdigest()
+
+
+def _tokenizer_sha256(tok) -> str | None:
+    """Content identity of a tokenizer object: vocabulary (token -> id), chat template, special-token map and eos id,
+    its own serialisation (normaliser, pre-tokenizer, merges) and the ids it produces for a fixed probe battery."""
+    if tok is None:
+        return None
+    vocab = tok.get_vocab() if hasattr(tok, "get_vocab") else None
+    payload = {"class": type(tok).__name__, "vocab": sorted(vocab.items()) if vocab else None,
+               "chat_template": getattr(tok, "chat_template", None), "special": getattr(tok, "special_tokens_map", None),
+               "eos": getattr(tok, "eos_token_id", None), "serialisation": _tokenizer_serialization(tok),
+               "behaviour": _tokenizer_behaviour(tok)}
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _checkpoint_manifest(path) -> dict | None:
+    """File manifest of a local checkpoint directory: relative name, size and sha256 of every file (weights, config,
+    tokenizer files). A frozen base weight replaced in the same directory changes it. None when path is not a directory
+    (a hub id: the revision in the model block is then what pins it). One streaming pass at launch."""
+    if not isinstance(path, str) or not os.path.isdir(path):
+        return None
+    root, files = Path(path), {}
+    for f in sorted(p for p in root.rglob("*") if p.is_file() and not any(part.startswith(".") for part in p.relative_to(root).parts)):
+        h = hashlib.sha256()
+        with open(f, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 23), b""):
+                h.update(chunk)
+        files[str(f.relative_to(root))] = {"bytes": f.stat().st_size, "sha256": h.hexdigest()}
+    return files
+
+
+def protocol_identity(mcfg: dict, policy, tok, adapter, sampler: str | None = None) -> dict:
+    """The resolved protocol a rollout and its log-probabilities depend on: the whole model block (stop_token, stop_token_id,
+    stop_at_eos, effort, adapter_config with its files hashed), the stop id actually used, the tokenizer's content hash and,
+    for a Team 5 adapter, the tokenizer sha256 in its manifest. A saved state is continued only when all of it is equal."""
+    out = {"model_config": _hash_files(mcfg), "stop_id": policy.eos_id, "tokenizer_sha256": _tokenizer_sha256(tok)}
+    manifest = _checkpoint_manifest(mcfg.get("path"))  # the frozen base weights and config, not just the path string
+    if manifest is not None:
+        out["base_checkpoint"] = manifest
+    elif mcfg.get("kind") == "hf":
+        out["hub_revision"] = mcfg.get("revision")      # a Hub id: the immutable revision build_model required and passed to the loaders
+    if sampler == "vllm":  # the stop set is explicit (the engine's default EOS is off); older states used the implicit one
+        out["vllm_stop_contract"] = "explicit-stop-set-v1"
+    for key in ("dictionary_sha256", "encoder_sha256"):  # declared in the model block; a different dictionary or encoder is another protocol
+        v = mcfg.get(key)
+        if v is not None and not (isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v)):
+            raise ValueError(f"model.{key} must be a lower-case hex sha256")
+        out[key] = v
+    if adapter is not None:
+        out["adapter_tokenizer_sha256"] = adapter.manifest["tokenizer"]["sha256"]
+        out["adapter_status"] = getattr(adapter, "status", None)
+        out["adapter_native"] = adapter.manifest.get("native")  # loaded dictionary / encoder / marker pins, valid vocabulary (PT-002)
+    return out
+
+
 def state_identity(cfg: dict, trainable_named, *, init_state_sha256: str | None = None,
-                   keep_zero_identity: dict | None = None) -> dict:
+                   keep_zero_identity: dict | None = None, protocol: dict) -> dict:
     """What must match for a saved state to be continued. `steps`, deadlines and paths may differ between calls."""
+    if not protocol:  # the resolved protocol (protocol_identity) is part of every identity; there is no identity without it
+        raise ValueError("state_identity needs the resolved protocol (train.protocol_identity)")
     t = cfg["train"]
     keys = ("algo", "k", "max_new", "temperature", "lr", "prompts_per_step", "ppo_epochs", "trainable", "tr_epsilon",
             "micro_rows", "weight_decay", "fp32_master", "sampler", "clip_eps", "kl_coef", "grad_clip", "screen")
+    if "heldout_max_new" in t:
+        keys += ("heldout_max_new",)
     if t.get("autocast") is not None:  # preserve identities of runs saved before this option existed
         keys += ("autocast",)
     if t.get("head_checkpoint"):  # changes rounding only, but say so in the identity; absent = off (older states)
@@ -387,25 +570,39 @@ def state_identity(cfg: dict, trainable_named, *, init_state_sha256: str | None 
         keys += ("quant",)
     if t.get("dt"):  # only present for Deletion Tuning runs, so states saved before train.dt existed stay valid
         keys += ("dt",)
+    if t.get("vllm"):  # engine dtype, max_model_len, memory share, eager mode: they change the sampled numbers
+        keys += ("vllm",)
+    if str(t.get("dt_gate_optim", "adamw")) != "adamw":  # DT gate optimizer routing; absent = adamw (older states)
+        keys += ("dt_gate_optim",)
+    if t.get("lora"):  # likewise only for LoRA runs
+        keys += ("lora",)
     if t.get("update_mode", "train") != "train":  # default runs keep the identities they had
         keys += ("update_mode",)
     if t.get("optimizer", "adamw") != "adamw":  # absent = AdamW (states saved before train.optimizer existed)
         keys += ("optimizer", "muon_lr")
     if t.get("algo") == DECOUPLED_V1:  # its IS weight is part of the objective (train() resolves the defaults into t)
         keys += ("tis_clip", "tis_mode")
+    if t.get("tis_clip") is not None and t.get("algo") != DECOUPLED_V1:  # the sampling correction of the ordinary algorithms
+        keys += ("tis_clip", "tis_mode")
     if t.get("route_replay"):  # opt-in; false or absent keeps the identities runs had before the option existed
         keys += ("route_replay",)
+    if t.get("freeze_shared_experts"):  # opt-in; false or absent preserves older state identities
+        keys += ("freeze_shared_experts",)
     model = {k_: cfg["model"].get(k_) for k_ in ("kind", "path", "dtype", "config")}
     if init_state_sha256 is not None:
         model["init_state_sha256"] = init_state_sha256
     train = {k_: t.get(k_) for k_ in keys}
+    if isinstance(train.get("lora"), dict):  # min_retained only sets when to warn, so a resume may change it
+        train["lora"] = {k_: v for k_, v in train["lora"].items() if k_ != "min_retained"}
     if keep_zero_identity is not None:
         train["keep_zero"] = keep_zero_identity
     names = "\n".join(f"{n}:{tuple(p_.shape)}" for n, p_ in trainable_named)
-    return {"version": STATE_VERSION, "seed": int(cfg.get("seed", 1234)), "model": model,
-            "task": {k_: _file_or_value(v) for k_, v in sorted(cfg["task"].items())},
-            "train": train,
-            "trainable_sha256": hashlib.sha256(names.encode()).hexdigest()}
+    ident = {"version": STATE_VERSION, "seed": int(cfg.get("seed", 1234)), "model": model,
+             "task": {k_: _file_or_value(v) for k_, v in sorted(cfg["task"].items())},
+             "train": train,
+             "trainable_sha256": hashlib.sha256(names.encode()).hexdigest()}
+    ident["protocol"] = protocol  # a state saved before the protocol was recorded has no such key and is refused by load_state
+    return ident
 
 
 def save_state(state_dir: Path, step: int, payload: dict, keep: int = 2) -> dict:
@@ -486,6 +683,52 @@ def load_dt():
     return mod
 
 
+def load_bench():
+    """teams/10-post-training/sft/bench/train.py (LoRALinear and apply_method, the SFT bench's LoRA), loaded by path."""
+    import importlib.util  # noqa: PLC0415
+    spec = importlib.util.spec_from_file_location("g10_sft_bench", HERE.parent / "sft" / "bench" / "train.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def lora_merged_weights(model, lora_cls) -> list[tuple[str, torch.Tensor]]:
+    """What a LoRA policy samples with: W + (alpha / r) B A for every wrapped layer, under its Hugging Face weight
+    name (the wrapper takes the original Linear's place, so its module name is the original one)."""
+    return [(f"{name}.weight", m.merged_weight()) for name, m in model.named_modules() if isinstance(m, lora_cls)]
+
+
+def lora_stream(model, lora_cls, on_stats=None):
+    """The LoRA sync as #202's streaming merge (lora_sync_guard.iter_merged_lora_weights): yields (Hugging Face
+    name.weight, bf16(W + (alpha / r) B A)) one wrapped layer at a time, the bytes rollout.VLLMSampler.sync sends for
+    lora_merged_weights, without an fp32 copy of every merged weight. With on_stats it measures the retained share in
+    the same pass and calls on_stats(summary) once the stream is used up."""
+    return lora_sync_guard.iter_merged_lora_weights(
+        [(n, m) for n, m in model.named_modules() if isinstance(m, lora_cls)], torch.bfloat16,
+        check_retention=on_stats is not None, warn=False, on_stats=on_stats)
+
+
+def lora_share(summary: dict) -> dict:
+    """lora_sync_guard's summary as the loop logs it: retained (None when the update is zero) and changed."""
+    return {"retained": round(summary["retained_proj"], 4) if summary.get("delta_norm") else None,
+            "changed": round(summary.get("changed_frac", 0.0), 6)}
+
+
+def lora_sync_retained(model, lora_cls) -> dict:
+    """How much of the LoRA update a bf16 sampler holds, from #202's measure: retained = <got, delta> / |delta|^2 summed
+    over the wrapped layers, with got = bf16(W + delta) - bf16(W), what vLLM is sent (so an fp32 base is measured
+    right too). 1.0 when the sampler holds the whole update, near 0 when it rounds away; changed = the share of merged
+    entries that differ from bf16(W). When W is on the bf16 grid (a bf16 checkpoint), an update much smaller than its
+    rounding step rounds back to W. The trainer's own forward under bf16 autocast adds the adapter's output to the bf16
+    W x and rounds it, so a small update is partly lost there too. The step loop
+    takes the same numbers from the sync's own stream at every vLLM sync; after a resume the summary's `first` is the
+    first step of that call."""
+    box: dict = {}
+    for _ in lora_stream(model, lora_cls, on_stats=box.update):
+        pass
+    return lora_share(box)
+
+
 def dt_hard_weights(dtmask, model) -> list[tuple[str, torch.Tensor]]:
     """What a Deletion Tuning policy samples with: W * 1[G > 0] for every masked layer, under its Hugging Face
     weight name. The sampler must hold these, never the soft-masked training weights."""
@@ -503,6 +746,27 @@ def score_completions(task, pairs: list[tuple[list[int], list[int]]], workers: i
     from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
     with ThreadPoolExecutor(workers) as ex:
         return list(ex.map(lambda pc: task.reward(*pc), pairs))
+
+
+def load_init_state(model, sd: dict) -> list[str]:
+    """Strict load of a trained state dict, except for tied weights the file holds once.
+
+    safetensors stores a shared tensor once, so a tied-head model (lm_head.weight is embed_tokens.weight) saved by
+    save_pretrained or save_model has no lm_head.weight key, and load_state_dict(strict=True) refused it (defect B4,
+    results/tsai_rehearsal_20261130.md). A missing key is accepted only when its parameter is the same tensor as a
+    parameter whose key is in the file; any other missing or unexpected key still fails. Returns the accepted keys.
+    """
+    names_of: dict[int, list[str]] = {}
+    for n, p in model.named_parameters(remove_duplicate=False):
+        names_of.setdefault(id(p), []).append(n)
+    alias = {n: ns for ns in names_of.values() if len(ns) > 1 for n in ns}
+    missing, unexpected = model.load_state_dict(sd, strict=False)
+    tied = sorted(k for k in missing if any(o in sd for o in alias.get(k, ()) if o != k))
+    bad = sorted(set(missing) - set(tied))
+    if bad or unexpected:
+        raise RuntimeError(f"model.init_state does not match the model: missing {bad[:5]} ({len(bad)}), "
+                           f"unexpected {sorted(unexpected)[:5]} ({len(unexpected)})")
+    return tied
 
 
 def set_trainable(model, patterns: list[str] | None) -> int:
@@ -530,14 +794,16 @@ def evaluate(sampler, task, prompts, k: int, max_new: int, temperature: float, g
 
 
 def length_stats(rolls, max_new: int, eos_id) -> dict:
-    """Share of completions that hit the token cap without ending (a cut answer scores 0), and mean length."""
+    """Share of completions that hit the token cap without ending (a cut answer scores 0), and mean length. eos_id is the whole declared
+    stop set (None, one id or several, see rollout.policy_stops): a row whose last token is any of them ended."""
     n = cut = toks = 0
+    stops = rollout.stop_set(eos_id)
     for r in rolls:
         lens = r.cmask.sum(1)
         last = r.seq[torch.arange(r.seq.shape[0]), r.seq.shape[1] - r.cmask.shape[1] + lens.clamp_min(1) - 1]
         hit = lens == max_new
-        if eos_id is not None:
-            hit = hit & (last != eos_id)
+        if stops:
+            hit = hit & ~torch.isin(last, torch.tensor(stops, dtype=last.dtype, device=last.device))
         cut += int(hit.sum())
         toks += int(lens.sum())
         n += lens.numel()
@@ -707,7 +973,7 @@ def logprob_gate(policy, model, items, update_mode: str, eps: float, micro_rows:
                 refs.append("rollout_lp")
             update_forward_mode(model, update_mode)
             cur = chunked_logprobs(policy, seq, plen, micro_rows)
-            gaps.append((cur.double() - ref.double())[cmask])
+            gaps.append((grpo.f64(cur) - grpo.f64(ref))[grpo.home(cmask)])
     model.train(was)
     d = torch.cat(gaps) if gaps else torch.zeros(0, dtype=torch.float64)
     n = int(d.numel())
@@ -722,6 +988,17 @@ def logprob_gate(policy, model, items, update_mode: str, eps: float, micro_rows:
            "reference": sorted(set(refs)), "mean_abs_tol": mean_abs_tol, "outside_frac_tol": outside_frac_tol}
     rec["ok"] = rec["finite"] and vals[1] <= mean_abs_tol and vals[2] <= outside_frac_tol
     return rec
+
+
+def clip_grad_finite(params, max_norm: float) -> float:
+    """Clip the gradient norm and refuse a non-finite one. Called before every optimizer.step: a NaN or inf gradient
+    raises here, so the weights, the optimizer moments and its step counter are never touched by that step."""
+    params = list(params)
+    try:
+        gn = torch.nn.utils.clip_grad_norm_(params, max_norm, error_if_nonfinite=True)
+    except RuntimeError as exc:
+        raise ValueError(f"non-finite gradient norm; optimizer step refused ({exc})") from exc
+    return float(gn)
 
 
 def backward_group(policy, group, algo: str, clip_eps: float, kl_coef: float, n_groups: int,
@@ -752,17 +1029,23 @@ def backward_group(policy, group, algo: str, clip_eps: float, kl_coef: float, n_
         new_lp = completion_logprobs(policy, seq[sl], plen)
         if seq_ratios is not None:
             m_ = cmask[sl].float()
-            seq_ratios.append(torch.exp(((new_lp.detach() - old_lp[sl]) * m_).sum(-1) / m_.sum(-1).clamp_min(1)))
+            lr_ = torch.where(cmask[sl].bool(), new_lp.detach() - old_lp[sl], torch.zeros_like(new_lp))  # padding NaN stays out
+            seq_ratios.append(torch.exp(lr_.sum(-1) / m_.sum(-1).clamp_min(1)))
         loss, st = grpo.policy_loss(new_lp, old_lp[sl], adv[sl], cmask[sl], algo, clip_eps, None, 0.0,
                                     None if isw is None else isw[sl])
         share = rows / k
         obj = loss * share
         if use_kl:
             m = cmask[sl].float()
-            d = (ref_lp[sl] - new_lp) * m
-            kl_part = ((torch.exp(d) - d - 1) * m).sum() / n_valid  # same k3 as grpo.policy_loss
+            d = torch.where(cmask[sl].bool(), ref_lp[sl] - new_lp, torch.zeros_like(new_lp))  # select, never NaN * 0
+            e_ = torch.exp(d)
+            if not bool(torch.isfinite(e_).all()):
+                raise ValueError("non-finite reference-KL term (log-ratio overflows exp)")
+            kl_part = ((e_ - d - 1) * m).sum() / n_valid  # same k3 as grpo.policy_loss
             obj = obj + kl_coef * kl_part
             agg["kl"] += float(kl_part.detach())
+        if not bool(torch.isfinite(obj.detach())):  # refuse before any gradient exists for this chunk
+            raise ValueError("non-finite objective before backward")
         (obj / n_groups).backward()
         total += float(loss.detach()) * share / n_groups
         if use_kl:
@@ -854,8 +1137,8 @@ def soft_hard_terms(soft_lp: torch.Tensor, hard_lp: torch.Tensor, cmask: torch.T
     m = cmask.bool()
     r = torch.where(m, soft_lp - hard_lp, torch.zeros_like(soft_lp))
     ratio = torch.exp(r)
-    return {"sh_k3_sum": torch.where(m, ratio - 1 - r, torch.zeros_like(r)).sum(dtype=torch.float64),
-            "sh_abs_sum": r.abs().sum(dtype=torch.float64),
+    return {"sh_k3_sum": torch.where(m, ratio - 1 - r, torch.zeros_like(r)).sum(dtype=grpo.sum_dtype(r)),
+            "sh_abs_sum": r.abs().sum(dtype=grpo.sum_dtype(r)),
             "sh_outside": (m & ((ratio < 1 - eps) | (ratio > 1 + eps))).sum()}
 
 
@@ -927,6 +1210,39 @@ def check_vllm_sync(policy, vllm, prompts, trainable_named, max_new: int = 16) -
 
 
 @no_grad()
+def check_vllm_sync_lora(policy, vllm, prompts, model, lora_cls, max_new: int = 16) -> dict:
+    """The sync check for LoRA: give every wrapped layer of the first block a random B (so W + (alpha / r) B A moves
+    well away from W in q/k/v/o and the MLP of that block), and measure the sampler/trainer gap before the change,
+    after it without a sync, and after syncing the merged weights; then restore B and sync again. Working sync:
+    unsynced gap >> synced gap ~ baseline gap. (One perturbed layer moved Qwen2.5-0.5B too little: unsynced k3 was
+    only 8.6x the synced one, under the 10x the check asks for.)"""
+    def gap():
+        rolls = vllm.sample(prompts, 2, max_new, 1.0, None)
+        ks = [grpo.mismatch(completion_logprobs(policy, r.seq, len(p)), r.rollout_lp, r.cmask)["k3"]
+              for p, r in zip(prompts, rolls)]
+        return sum(ks) / len(ks)
+
+    wrapped = [(n, m) for n, m in model.named_modules() if isinstance(m, lora_cls)]
+    block = wrapped[0][0].rsplit(".", 2)[0] + "."  # e.g. model.layers.0.
+    layers = [(n, m) for n, m in wrapped if n.startswith(block)]
+    gen = torch.Generator().manual_seed(0)
+    base = gap()
+    saved = [m.lora_B.detach().clone() for _, m in layers]
+    for (_, m), s_ in zip(layers, saved):
+        m.lora_B.copy_(torch.randn(s_.shape, generator=gen).to(s_))
+    unsynced = gap()
+    vllm.sync(lora_stream(model, lora_cls))
+    synced = gap()
+    for (_, m), s_ in zip(layers, saved):
+        m.lora_B.copy_(s_)
+    vllm.sync(lora_stream(model, lora_cls))
+    restored = gap()
+    ok = unsynced > 10 * max(synced, 1e-4) and synced < 10 * base + 0.05 and restored < 10 * base + 0.05
+    return {"baseline_k3": base, "perturbed_layer": f"{block}* ({len(layers)} layers)", "perturbed_unsynced_k3": unsynced,
+            "perturbed_synced_k3": synced, "restored_k3": restored, "ok": bool(ok), "sync_path": vllm.sync_path}
+
+
+@no_grad()
 def check_vllm_sync_dt(policy, vllm, prompts, dtmask, model, max_new: int = 16) -> dict:
     """The sync check for Deletion Tuning: delete one whole masked layer (all its logits negative), and measure the
     sampler/trainer gap before the change, after it without a sync, and after syncing the hard-masked weights; then
@@ -956,6 +1272,22 @@ def check_vllm_sync_dt(policy, vllm, prompts, dtmask, model, max_new: int = 16) 
 
 
 def train(cfg: dict) -> dict:
+    """train._train behind the global exposure budget (train.exposure_budget, OFF by default; V3-PK-005): a step that fails frees its hold and
+    rolls the ledger's accepted lineage back to the last checkpoint (the attempt stays spent), then the error propagates."""
+    t = cfg["train"]
+    guard = exposure_guard.from_config(t.get("exposure_budget"), Path(cfg.get("out_dir", "out")).name, paid_launch=t.get("paid_launch"))
+    try:
+        return _train(cfg, guard)
+    except BaseException as exc:
+        if guard is not None:
+            guard.fail_quietly(exc)       # a failing ledger must not hide the error that is propagating
+        raise
+
+
+def _train(cfg: dict, exposure=None) -> dict:
+    capability_gate.check_capabilities(cfg)  # single-turn synchronous only; refused before anything is created
+    if cfg["task"].get("kind") == "stdio":
+        require_docker_runner()  # before any model, folder or state exists
     seed = int(cfg.get("seed", 1234))
     random.seed(seed)
     torch.manual_seed(seed)
@@ -967,6 +1299,12 @@ def train(cfg: dict) -> dict:
         raise ValueError("train.save_trainable_dtype must be bfloat16 or float32")
     algo, k, max_new = t["algo"], int(t["k"]), int(t["max_new"])
     temperature = float(t["temperature"])
+    if temperature != 1.0:
+        # Every training sampler (policy, g5_batch, hf_batch, vllm, quant) scores with raw log_softmax(logits) and uses
+        # those values as pi_sampler / old_lp. Sampling at T != 1 draws from softmax(logits / T), so the stored
+        # denominator would not be the sampling distribution (PT-005). Refused before any model is loaded.
+        raise ValueError(f"training needs temperature 1.0 (got {temperature:g}): the trainer scores with the raw model "
+                         "distribution, so a tempered sampler would make the sampler ratio and the trust-region mask wrong")
     if algo not in TRAIN_ALGOS:
         raise ValueError(f"unknown algo {algo!r}; choose from {TRAIN_ALGOS}")
     decoupled = algo == DECOUPLED_V1
@@ -1025,10 +1363,6 @@ def train(cfg: dict) -> dict:
     sampler_kind = t.get("sampler") or ("hf_batch" if cfg["model"]["kind"] in ("hf", "tiny_olmoe") else "policy")
     if sampler_kind == "vllm" and cfg["model"].get("init_state"):
         raise ValueError("model.init_state is incompatible with the vLLM sampler; use a sampler backed by the trainer")
-    if v1 and sampler_kind == "vllm" and temperature != 1.0:
-        # vLLM reports log-probabilities of the raw model distribution; they equal the sampling distribution only at
-        # temperature 1 without truncation (rollout.py), and objective_v1 uses them as the ratio denominator.
-        raise ValueError("objective_v1 with the vllm sampler needs temperature 1.0 (sampler ratio contract)")
     if cfg["model"]["kind"] == "team5_adapter" and sampler_kind not in ("policy", "g5_batch", "quant"):
         raise ValueError(f"sampler {sampler_kind} is not available for the G5 LanguageModel; use sampler: policy or g5_batch")
     if route_replay and sampler_kind not in ("policy", "g5_batch", "quant"):
@@ -1055,6 +1389,14 @@ def train(cfg: dict) -> dict:
         check = rollout_check.RolloutCheck(t["rollout_check"])
     if sampler_kind == "g5_batch" and cfg["model"]["kind"] != "team5_adapter":
         raise ValueError("sampler g5_batch is for the G5 LanguageModel (model.kind team5_adapter)")
+    if t.get("dt"):  # capability matrix (PT-007): every unsupported Deletion Tuning combination fails here, before any model exists
+        if cfg["model"]["kind"] == "team5_adapter":
+            raise ValueError("Deletion Tuning inside the RL loop is not supported for the G5 adapter. Supported G5 experiment: "
+                             "DT-SFT (capstone/sft_g5.py --method dt) and then ordinary RL on the baked weights with keep_zero. "
+                             "In-loop DT on G5 needs its own adapter integration and validation first.")
+        if not v1 or decoupled or t.get("trainable"):
+            raise ValueError("train.dt needs algo objective_v1 (not decoupled_objective_v1 or GRPO), an hf model and no "
+                             "train.trainable patterns")
     pool = None
     if int(t.get("reward_pool", 0)) > 0:  # before any model loads: the workers must be forked from a small process
         if cfg["task"]["kind"] != "stdio":
@@ -1066,6 +1408,7 @@ def train(cfg: dict) -> dict:
         vllm = rollout.VLLMSampler(cfg["model"]["path"], seed=seed, **t.get("vllm", {}))
     policy, tok = build_model(cfg["model"], device)
     init_state_info = None
+    behavior_sha = capability_gate.behavior_identity(cfg, policy.eos_id, sampler_kind)  # frozen for the run (synchronous: one version per step)
     if cfg["model"].get("init_state"):  # a trained state dict (e.g. SFT output) for the same architecture
         from safetensors.torch import load  # noqa: PLC0415
         ip = Path(cfg["model"]["init_state"])
@@ -1074,9 +1417,11 @@ def train(cfg: dict) -> dict:
         got = hashlib.sha256(raw).hexdigest()
         if want and want != got:
             raise ValueError(f"model.init_state sha256 {got} != expected {want}")
-        policy.model.load_state_dict(load(raw), strict=True)
+        tied_skipped = load_init_state(policy.model, load(raw))
         del raw
         init_state_info = {"path": str(ip), "sha256": got}
+        if tied_skipped:
+            init_state_info["tied_keys_not_in_file"] = tied_skipped
     task = build_task(cfg["task"], tok, seed) if pool is None else build_task(cfg["task"], tok, seed, pool)
 
     model = policy.model
@@ -1133,6 +1478,23 @@ def train(cfg: dict) -> dict:
                    "official": dtmask.OFFICIAL}
         del scores
         model.eval()
+    lora_cfg, lora_cls, lora_info = t.get("lora"), None, None
+    lora_warned, lora_retained = False, []  # the bf16 sampler's share of the LoRA update, per synced step
+    if lora_cfg:  # LoRA as the RL method: the only trainable tensors are lora_A / lora_B (the SFT bench's code)
+        if (dt_cfg or adapter is not None or t.get("trainable") or sampler_kind == "quant"
+                or cfg["model"]["kind"] not in ("hf", "tiny_olmoe")):
+            raise ValueError("train.lora needs a Hugging Face model (kind hf or tiny_olmoe), no train.dt, no "
+                             "train.trainable patterns and no sampler quant")
+        bench = load_bench()
+        lora_cls = bench.LoRALinear
+        lora_info = bench.apply_method(model, "lora", argparse.Namespace(
+            lora_r=int(lora_cfg.get("r", 4)), lora_alpha=float(lora_cfg.get("alpha", 8.0)), seed=seed))
+        if not lora_info["wrapped_modules"]:
+            raise ValueError(f"train.lora wrapped no layer (targets {lora_info['targets']})")
+    freeze_shared = bool(t.get("freeze_shared_experts", False))
+    shared_patterns = tuple(cfg.get("shared_expert_patterns", router.SHARED_EXPERT_PATTERNS))
+    shared_frozen = router.freeze_shared_experts(model, shared_patterns) if freeze_shared else []
+    shared_checksum_before = router.shared_expert_checksum(model, shared_patterns) if freeze_shared else None
     n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
     n_fp32 = use_fp32_master(policy) if t.get("fp32_master", True) and not dt_cfg else 0
     if t.get("autocast") is not None:
@@ -1167,8 +1529,15 @@ def train(cfg: dict) -> dict:
         if kz_log["deleted_nonzero_at_start"]:
             raise ValueError(f"{kz_log['deleted_nonzero_at_start']} deleted weights are nonzero before RL starts")
 
+    lora_stats: dict = {}  # filled by the LoRA sync stream once vllm.sync has used it up
+
     def sync_named():  # what the sampler must hold after an update
-        return dt_hard_weights(dtmask, model) if dt_cfg else trainable_named
+        if dt_cfg:
+            return dt_hard_weights(dtmask, model)
+        if lora_cfg:
+            lora_stats.clear()
+            return lora_stream(model, lora_cls, on_stats=lora_stats.update)
+        return trainable_named
     pad_id = tok.pad_token_id if tok is not None and tok.pad_token_id is not None else None
     if sampler_kind == "quant":
         sampler = quant_rollout.QuantRolloutSampler(policy, quant_cfg["scheme"], pad_id,
@@ -1189,6 +1558,19 @@ def train(cfg: dict) -> dict:
         ref.model.eval()
     start_w = StartWeights(model)  # CPU copy of the trainable weights: weight-change check, and KL to start
     opt_kind = str(t.get("optimizer", "adamw"))
+    lr_val = float(t["lr"])
+    muon_lr_explicit = "muon_lr" in t and t["muon_lr"] is not None
+    muon_lr_val = float(t["muon_lr"]) if muon_lr_explicit else lr_val
+    if opt_kind in ("hybrid_muon", "muon") and (
+        not muon_lr_explicit or (muon_lr_val <= MUON_LR_STALL_WARN_AT and muon_lr_val <= 2.0 * lr_val)
+    ):
+        warnings.warn(
+            f"optimizer={opt_kind!r} with muon_lr={muon_lr_val:g} (lr={lr_val:g}, explicit={muon_lr_explicit}): "
+            f"Muon spectral-norm updates stalled at 1e-5 in Studies 24-25; set an explicit muon_lr "
+            f"(1e-4..3e-4 operating band on external surrogates; 1e-3 collapsed syntax) and calibrate on your model.",
+            MuonLRScaleWarning,
+            stacklevel=2,
+        )
     capstone_dir = str(HERE.parent / "capstone")
     if capstone_dir not in sys.path:
         sys.path.insert(0, capstone_dir)
@@ -1196,8 +1578,8 @@ def train(cfg: dict) -> dict:
     opt = ho.build_optimizer(
         trainable_named,
         kind=opt_kind,
-        lr=float(t["lr"]),
-        muon_lr=float(t.get("muon_lr", t["lr"])),
+        lr=lr_val,
+        muon_lr=muon_lr_val,
         wd=float(t.get("weight_decay", 0.0)),
         # RL's AdamW has always run torch's default betas; hybrid Muon's AdamW group takes 0.95, as Team 5's does
         betas=(0.9, 0.999) if opt_kind == "adamw" else (0.9, 0.95),
@@ -1217,6 +1599,18 @@ def train(cfg: dict) -> dict:
     fail_on_lost = bool(t.get("fail_on_lost_update", not dt_cfg))
     min_stored = float(t.get("min_stored_update_ratio", 0.5))
     reward_workers = int(t.get("reward_workers", 1))
+    retry_cap = int(t.get("retry_attempts", 1))          # RL-14: attempts per sample when the scorer (not the model) fails; 1 = no retry
+    ledger = retry_ledger.RetryLedger(retry_cap)
+    if retry_cap > 1 and reward_workers > 1:
+        raise ValueError("train.retry_attempts > 1 is wired for reward_workers 1 only (the pooled scorer is retried by its own pool)")
+    raw_reward = task.reward                              # the training groups retry through score_group; evaluation and screening through this wrapper
+    if retry_cap > 1:
+        eval_calls = itertools.count()
+
+        def task_reward_with_retry(p, c):
+            return retry_ledger.score_group(ledger, f"eval:{next(eval_calls)}", "eval", "unknown", [c], lambda c_: raw_reward(p, c_))[0]
+
+        task.reward = task_reward_with_retry
     log_routing = bool(t.get("routing_log", False)) and bool(routing.router_modules(model))
     t5rr, rr_copy = None, {}
     if route_replay:
@@ -1261,9 +1655,13 @@ def train(cfg: dict) -> dict:
     if state_dir is not None:
         identity = state_identity(
             cfg, trainable_named, init_state_sha256=init_state_info["sha256"] if init_state_info else None,
-            keep_zero_identity=kz_identity,
+            keep_zero_identity=kz_identity, protocol=protocol_identity(cfg["model"], policy, tok, adapter, sampler_kind),
         )
+        if exposure is not None:       # the budget declaration is part of what a resume must share; off adds no key
+            identity["exposure"] = exposure.identity()
         resumed = load_state(state_dir, identity)
+        if exposure is not None and resumed is not None:
+            exposure.restore(resumed.get("exposure"))
     quant_stop = resumed.get("quant_stop") if resumed is not None else None  # a stop stays after a restart
     if check is not None:
         check.start(state_dir, int(resumed["step"]) if resumed is not None else 0)
@@ -1311,7 +1709,10 @@ def train(cfg: dict) -> dict:
     def write_state(step, evaluated=False):
         # evaluated: the step's evaluations (which draw on gen) are done and logged; a state saved before them makes
         # the resumed run drop and redo them, so the generators stay where an uninterrupted run has them
+        if exposure is not None:       # the ledger checkpoint and this state are made together; the state names it
+            exposure.checkpoint(f"state{step}{'e' if evaluated else ''}")
         payload = {"identity": identity, "step": step, "order": list(order), "cohort_ids": cohort_ids,
+                   **({"exposure": exposure.state()} if exposure is not None else {}),
                    "evaluated": evaluated,
                    "elapsed_s": prior_s + time.time() - start,
                    "trainable": {n_: p_.detach().to("cpu", copy=True) for n_, p_ in trainable_named},
@@ -1337,12 +1738,13 @@ def train(cfg: dict) -> dict:
         cohort_scores[step] = scores
         rec_ = {"name": "train_cohort", "step": step, "k": cohort_k, "problems": len(scores),
                 "prompt_order_sha256": prompt_order_sha256(task, task.train),
-                "pass": sum(scores) / len(scores), "scores": scores, **length_stats(rolls, max_new, policy.eos_id),
+                "pass": sum(scores) / len(scores), "scores": scores, **length_stats(rolls, max_new, rollout.policy_stops(policy)),
                 "reasons": pop_reasons(task), "seconds": round(time.time() - c0_, 1)}
         append_jsonl(evals_path, rec_)
         print(json.dumps({k_: v for k_, v in rec_.items() if k_ != "scores"}), flush=True)
     probe: dict = {}
     eval_k = int(t.get("eval_k", 4))
+    heldout_max_new = int(t.get("heldout_max_new", max_new))
     extra_max_new = int(t["extra_eval_max_new"]) if t.get("extra_eval_max_new") else None
     extra_evals: dict = {}
 
@@ -1350,25 +1752,26 @@ def train(cfg: dict) -> dict:
         scores, rolls = evaluate(eval_sampler, task, task.heldout, eval_k, extra_max_new, temperature, gen_extra,
                                  reward_workers)
         extra_evals[step] = {"pass": sum(scores) / len(scores), "scores": scores,
-                             **length_stats(rolls, extra_max_new, policy.eos_id)}
+                             **length_stats(rolls, extra_max_new, rollout.policy_stops(policy))}
         print(json.dumps({"extra_eval_step": step, "max_new": extra_max_new,
                           **{k_: v for k_, v in extra_evals[step].items() if k_ != "scores"}}), flush=True)
 
     def log_heldout(step):
         c0_ = time.time()
         pop_reasons(task)  # start this evaluation's reason counts from zero
-        scores, rolls = evaluate(eval_sampler, task, task.heldout, eval_k, max_new, temperature, gen, reward_workers)
+        scores, rolls = evaluate(eval_sampler, task, task.heldout, eval_k, heldout_max_new, temperature, gen, reward_workers)
         r = sum(scores) / len(scores)
         heldout_curve.append((step, r))
         heldout_scores[step] = scores
-        extra = dict(length_stats(rolls, max_new, policy.eos_id))
+        extra = dict(length_stats(rolls, heldout_max_new, rollout.policy_stops(policy)))
         append_jsonl(evals_path, {"name": "heldout", "step": step, "k": eval_k, "problems": len(scores), "pass": r,
                                   "prompt_order_sha256": prompt_order_sha256(task, task.heldout),
                                   "scores": scores, **extra, "reasons": pop_reasons(task),
+                                  **({"max_new": heldout_max_new} if "heldout_max_new" in t else {}),
                                   "seconds": round(time.time() - c0_, 1)})
         if quant_guard:  # the same held-out prompts sampled by the quantized copy of the same weights
             q0_ = time.time()
-            q_scores, _ = evaluate(sampler, task, task.heldout, eval_k, max_new, temperature, gens["gen_quant"],
+            q_scores, _ = evaluate(sampler, task, task.heldout, eval_k, heldout_max_new, temperature, gens["gen_quant"],
                                    reward_workers)
             extra["heldout_reward_quant"] = sum(q_scores) / len(q_scores)
             append_jsonl(evals_path, {"name": "heldout_quant", "step": step, "k": eval_k, "problems": len(q_scores),
@@ -1399,6 +1802,7 @@ def train(cfg: dict) -> dict:
     sync_check = None
     if vllm is not None and t.get("verify_sync", True):
         sync_check = (check_vllm_sync_dt(policy, vllm, task.train[:2], dtmask, model) if dt_cfg else
+                      check_vllm_sync_lora(policy, vllm, task.train[:2], model, lora_cls) if lora_cfg else
                       check_vllm_sync(policy, vllm, task.train[:2], trainable_named))
         print(json.dumps({"vllm_sync_check": sync_check}), flush=True)
         (out / "vllm_sync_check.json").write_text(json.dumps(sync_check, indent=1))
@@ -1456,7 +1860,7 @@ def train(cfg: dict) -> dict:
                  "mixed_ids": [i for i, c in zip(ids, passes) if 0 < c < k_s],
                  "sampled_tokens": s_tok, "rollout_s": round(s_time, 2), "score_s": round(time.time() - c0 - s_time, 2),
                  "reasons": pop_reasons(task), "reward_workers": reward_workers,
-                 **length_stats(s_rolls, max_new, policy.eos_id), **gpu_memory(device)}
+                 **length_stats(s_rolls, max_new, rollout.policy_stops(policy)), **gpu_memory(device)}
         (out / "screen.json").write_text(json.dumps(rec_s, indent=1))
         print(json.dumps({"screen": {k_: v for k_, v in rec_s.items() if k_ not in ("per_task", "mixed_ids")}}),
               flush=True)
@@ -1496,6 +1900,8 @@ def train(cfg: dict) -> dict:
             write_state(start_step, evaluated=True)
     steps_done, paused, last_step_s = start_step, False, 0.0
     opt_sync = (lambda: torch.cuda.synchronize(device)) if time_sync else None  # so optim_step_s times the step itself
+    exposure_stop = None
+    exposure_prompt_max = max((len(p_) for p_ in task.train), default=0) if exposure is not None else 0
     for step in range(start_step + 1, int(t["steps"]) + 1):
         if quant_stop:  # restored: no further training, only the final evaluation and summary
             break
@@ -1508,6 +1914,12 @@ def train(cfg: dict) -> dict:
             print(json.dumps({"paused": f"deadline or max_steps_this_call reached before step {step}"}), flush=True)
             paused = True
             break
+        if exposure is not None:       # hold the step's allowance before any work is dispatched (and before the shuffle draws from the generator)
+            try:
+                exposure.reserve(step, int(t["prompts_per_step"]) * k * (exposure_prompt_max + max_new), repeats=max(1, int(t.get("ppo_epochs", 1))))
+            except exposure_guard.ExposureRefused as exc_:
+                exposure_stop = str(exc_)
+                break
         steps_done = step
         times = {}
         random.shuffle(order)
@@ -1516,6 +1928,7 @@ def train(cfg: dict) -> dict:
         if route_replay and sampler_kind == "quant":
             rr_copy["want"] = True
         rolls = sampler.sample(batch, k, max_new, temperature, gen)
+        rl_guards.check_rollouts(rolls, batch, k)
         if rr_copy.get("want"):  # the copy's routes from its rollout_lp forwards: one per prompt, in prompt order
             rr_copy["want"] = False
             got_ = rr_copy.pop("routes", [])
@@ -1527,6 +1940,7 @@ def train(cfg: dict) -> dict:
                 if getattr(r_, "routes", None) is None:
                     r_.routes = g_
         times["rollout"] = clock() - c0
+        step_ids_sha = capability_gate.sampled_ids_sha256(batch, rolls)  # the exact sampled ids of this step, before anything can touch them
         quant_rec = {}
         if quant_cfg is not None:  # of this step's training rollout (evaluations sample again later)
             quant_rec = {"quant_scheme": quant_cfg["scheme"], "quant_refresh_s": round(sampler.last["refresh_s"], 4),
@@ -1534,7 +1948,7 @@ def train(cfg: dict) -> dict:
         optim_s0 = opt.optim_seconds
         sampled_tokens = int(sum(int(r.cmask.sum()) for r in rolls))
         lab5_rec = {"completion_length": {k_: round(v, 4) for k_, v in
-                                          rollout.completion_length_stats(rolls, max_new, policy.eos_id).items() if k_ != "n"}}
+                                          rollout.completion_length_stats(rolls, max_new, rollout.policy_stops(policy)).items() if k_ != "n"}}
         c0 = clock()
         groups, rewards_all, dropped, mism = [], [], 0, []
         scored = []
@@ -1548,10 +1962,15 @@ def train(cfg: dict) -> dict:
         for gi, (p, r) in enumerate(zip(batch, rolls)):
             if reward_workers > 1:
                 rewards = torch.tensor(flat[gi * k:(gi + 1) * k])
+            elif retry_cap > 1:   # RL-14: an infrastructure failure is re-scored up to the cap; model failures are final
+                rewards = torch.tensor(retry_ledger.score_group(
+                    ledger, str(getattr(task, "_items", {}).get(tuple(p), gi)), sub_fn(p) if sub_fn is not None else "unknown",
+                    getattr(task, "language_of", lambda _p: "unknown")(p),
+                    [row[m].tolist() for row, m in zip(r.seq[:, len(p):], r.cmask)], lambda c, p=p: raw_reward(p, c)))
             else:
                 rewards = torch.tensor([task.reward(p, row[m].tolist()) for row, m in zip(r.seq[:, len(p):], r.cmask)])
             rewards_all += rewards.tolist()
-            scored.append((p, r, grpo.advantages(rewards, adv_algo)))
+            scored.append((p, r, grpo.advantages(rewards, adv_algo, k=k)))
             if sub_fn is not None:  # input mixture vs what survives group dropping, per subgroup
                 sg = subgroups.setdefault(sub_fn(p), {"groups": 0, "kept": 0, "tokens": 0, "kept_tokens": 0,
                                                       "rollouts": 0, "passes": 0})
@@ -1635,6 +2054,13 @@ def train(cfg: dict) -> dict:
         step_flip = step_top1 = step_mass = None
         grad_norm = None
         v1_rec = {}
+        n_real = 0
+        if not v1:  # every ordinary algorithm: finite old/reference log-probabilities on real tokens, and a step needs real tokens
+            n_real = int(sum(g_[1].sum() for g_ in groups)) if groups else 0
+            for g_ in groups:
+                for lp_ in (g_[3], g_[4]):
+                    if lp_ is not None and not bool(torch.isfinite(torch.where(g_[1], lp_, 0.0)).all()):
+                        raise ValueError("non-finite old or reference log-probability on a real action token")
         if v1:
             stats = {}
             n_tok = int(sum(g_[1].sum() for g_ in groups)) if groups else 0  # batch-global T (one host sync)
@@ -1670,10 +2096,12 @@ def train(cfg: dict) -> dict:
                 if dt_cfg and dt_info["lambda"] > 0:  # official regulariser, once per optimizer step
                     lam_t = dtmask.lambda_at(min(dt_layer0.current_step, dt_info["alpha_steps"]), dt_info["alpha_steps"],
                                              dt_info["lambda"])
+                    if not math.isfinite(lam_t):
+                        raise ValueError("non-finite DT regulariser weight; optimizer step refused")
                     if lam_t > 0:  # same gradient as (-lam_t * regulariser).backward(), no graph (12 B/weight, bf16 W)
-                        dtmask.regulariser_backward_(model, lam_t)
-                grad_norm = float(torch.nn.utils.clip_grad_norm_([p for _, p in trainable_named],
-                                                                 float(t.get("grad_clip", 1.0))))
+                        if not math.isfinite(dtmask.regulariser_backward_(model, lam_t)):
+                            raise ValueError("non-finite DT regulariser value; optimizer step refused")
+                grad_norm = clip_grad_finite([p for _, p in trainable_named], float(t.get("grad_clip", 1.0)))
                 probe_w.before()
                 opt.step(sync_fn=opt_sync)
                 if dt_cfg:
@@ -1719,7 +2147,7 @@ def train(cfg: dict) -> dict:
                 v1_rec["epochs"] = epochs
         elif v1:
             pass  # every group dropped, or kept groups without a real token: no zero_grad, no step, no state
-        elif groups:
+        elif groups and n_real > 0:  # no real action token in the kept groups: no backward, no optimizer step
             if log_routing:
                 g = groups[0]
                 fmask = routing.completion_positions(g[5], g[1])
@@ -1738,8 +2166,7 @@ def train(cfg: dict) -> dict:
                         loss_val += lv
                 if route_rr is not None:
                     route_flips.append(route_rr.flip_stats())
-                grad_norm = float(torch.nn.utils.clip_grad_norm_([p for _, p in trainable_named],
-                                                                 float(t.get("grad_clip", 1.0))))
+                grad_norm = clip_grad_finite([p for _, p in trainable_named], float(t.get("grad_clip", 1.0)))
                 opt.step(sync_fn=opt_sync)
             if gspo_ratios:  # the last epoch's: the ratio the clip acts on once the policy has moved (one host transfer)
                 lab5_rec["gspo_ratio"] = grpo.gspo_ratio_stats(torch.cat(gspo_ratios))
@@ -1767,20 +2194,46 @@ def train(cfg: dict) -> dict:
             times["keep_zero_checks"] = time.perf_counter() - c0
         c0 = clock()
         sync_bytes = 0
+        lora_rec = {}
         if vllm is not None:
             vllm.wake_up()
             if groups:
                 sync_bytes = vllm.sync(sync_named())
+                if lora_cfg and lora_stats:  # the sync's stream measured what the bf16 sampler holds of the update
+                    lr_ = lora_share(lora_stats)
+                    lora_rec = {"lora_sync_retained": lr_["retained"], "lora_sync_changed": lr_["changed"]}
         times["sync"] = clock() - c0
-        rec = {"step": step, "train_reward": sum(rewards_all) / len(rewards_all), "groups_used": len(groups),
+        if lora_rec and lora_rec["lora_sync_retained"] is not None:
+            share = lora_rec["lora_sync_retained"]
+            lora_retained.append(share)
+            lora_floor = float(lora_cfg.get("min_retained", 0.5))
+            if share < lora_floor and not lora_warned:
+                lora_warned = True
+                print(json.dumps({"warning": f"the bf16 sampler's weights hold only {share:.0%} of the LoRA update "
+                                             f"(floor {lora_floor:.0%}): most of it is below W's bf16 rounding step, "
+                                             "and the trainer's bf16 forward rounds a small update too, so raise the "
+                                             "lr", "step": step}), flush=True)
+        if exposure is not None:       # what the update really processed: prompt and trained completion tokens of the groups that were used
+            kept_ = [(p_, r_) for p_, r_, adv_ in scored if adv_ is not None]
+            sup_ = sum(int(r_.cmask.sum()) for _, r_ in kept_)
+            # every optimizer pass (ppo_epochs) is a learner exposure of the same groups (V4-PK-004)
+            exposure.record(processed=sum(k * len(p_) for p_, _ in kept_) + sup_, supervised=sup_, repeats=max(1, int(t.get("ppo_epochs", 1))))
+        rec = {"step": step, "policy_version": step - 1, "behavior_sha256": behavior_sha,
+               "rollout_ids_sha256": step_ids_sha,
+               "train_reward": sum(rewards_all) / len(rewards_all), "groups_used": len(groups),
                "groups_dropped": dropped, "loss": loss_val, **stats, **v1_rec, **kz_rec,
                "sampled_tokens": sampled_tokens,
                "rollout_tokens_per_s": round(sampled_tokens / max(times["rollout"], 1e-9), 1),
                "times_s": {k_: round(v, 3) for k_, v in times.items()}, "step_s": round(sum(times.values()), 3),
-               "sync_mb": round(sync_bytes / 2**20, 1), **gpu_memory(device), **({"times_synced": True} if time_sync else {}),
+               "sync_mb": round(sync_bytes / 2**20, 1), **lora_rec, **gpu_memory(device),
+               **({"times_synced": True} if time_sync else {}),
                "seconds": round(prior_s + time.time() - start, 1)}
+        if exposure is not None:
+            rec["exposure"] = exposure.summary()
         if step_reasons is not None:
             rec["reasons"] = step_reasons
+        if retry_cap > 1:   # the audit by (source, language): attempts, retries, failures and capped tasks so far
+            rec["retry_audit"] = {f"{s}|{l}": v for (s, l), v in sorted(ledger.audit().items())}
         if subgroups:
             rec["subgroups"] = dict(sorted(subgroups.items()))
         rec.update(quant_rec)
@@ -1839,6 +2292,13 @@ def train(cfg: dict) -> dict:
             break
     metrics_f.close()
     planned_steps = int(t["steps"])
+    if exposure_stop is not None:   # the budget refused the next step: stop cleanly, state on disk, nothing dispatched
+        if steps_done > start_step and steps_done % state_every and steps_done % int(t.get("eval_every", 10)) and state_dir is not None:
+            write_state(steps_done)
+        status = {"status": "EXPOSURE_REFUSED", "steps_done": steps_done, "steps_planned": planned_steps, "reason": exposure_stop,
+                  "exposure": exposure.summary()}
+        (out / "status.json").write_text(json.dumps(status))
+        return status
     if paused:  # out of time for this invocation: the state is on disk, the next call continues from it
         if steps_done > start_step and steps_done % state_every and steps_done % int(t.get("eval_every", 10)):
             write_state(steps_done)
@@ -1871,6 +2331,9 @@ def train(cfg: dict) -> dict:
                          "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
     checksum_after = "dense model: no router" if dense else router.router_checksum(model, patterns)
+    shared_checksum_after = router.shared_expert_checksum(model, shared_patterns) if freeze_shared else None
+    if freeze_shared and shared_checksum_before != shared_checksum_after:
+        raise RuntimeError("frozen shared-expert parameters changed during RL training")
     router.clear_router_bias_load(model)
     bias_after = router.router_bias_checksum(model)
     # pass False also when the arm's config says a bias exists but no router_bias buffer is found (job BNP)
@@ -1907,6 +2370,12 @@ def train(cfg: dict) -> dict:
         ks = [r["mismatch_k3"] for r in recs if "mismatch_k3" in r]
         summary["mean_mismatch_k3"] = round(sum(ks) / len(ks), 6)
     summary["router_trainable"] = router_trainable
+    if freeze_shared:
+        summary["freeze_shared_experts"] = True
+        summary["shared_experts_frozen"] = shared_frozen
+        summary["shared_checksum_before"] = shared_checksum_before
+        summary["shared_checksum_after"] = shared_checksum_after
+        summary["shared_unchanged"] = shared_checksum_before == shared_checksum_after
     if planned_steps != summary["steps"]:
         summary["steps_planned"] = planned_steps
     if v1:
@@ -1966,6 +2435,12 @@ def train(cfg: dict) -> dict:
     if dt_cfg:
         summary["deletion_tuning"] = {**dt_info, "deletion_final": dtmask.deletion_stats(model),
                                       "alpha_final": dt_layer0.alpha, "optimizer_steps": dt_layer0.current_step}
+    if lora_cfg:  # adapter size at 4 bytes per trained value (fp32 lora_A and lora_B)
+        summary["lora"] = {**lora_info, "adapter_bytes_fp32": int(lora_info["trainable"]) * 4}
+        if lora_retained:  # vLLM sampler only: what share of the update the bf16 merge kept
+            summary["lora"]["sync_retained"] = {"first": lora_retained[0], "last": lora_retained[-1],
+                                                "min": min(lora_retained),
+                                                "floor": float(lora_cfg.get("min_retained", 0.5))}
     if state_dir is not None:
         summary["status"] = "COMPLETE"
         summary["state"] = json.loads((state_dir / "LATEST.json").read_text())

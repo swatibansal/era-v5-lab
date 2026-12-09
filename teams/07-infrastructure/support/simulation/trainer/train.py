@@ -32,6 +32,7 @@ sys.path[:0] = [os.path.join(HERE, ".."), os.path.join(HERE, "..", "..", "..")]
 from ckpt.ckpt import (EXIT_DONE, EXIT_FATAL, EXIT_RETRY, Checkpointer, CheckpointError,  # noqa: E402
                        EnvMismatchError, FrozenChangedError, NonFiniteError, StrictLoadError, float_bits)
 from common.events import emit  # noqa: E402
+from common.heartbeat import beat  # noqa: E402
 from common.reasons import write_exit_note  # noqa: E402
 from ckpt.ds_ckpt import DSCheckpointer  # noqa: E402
 from trainer.tiny import FROZEN_KEYS, SyntheticLoader, TinyLM, lm_loss, make_probe_fn  # noqa: E402
@@ -246,6 +247,9 @@ def main(argv=None) -> int:
             write_exit_note(EXIT_FATAL, type(e).__name__, None, str(e))
         print(f"FATAL restore: {e}", file=sys.stderr)
         return EXIT_FATAL
+    if os.environ.get("V5_TEST_DUMP_RESTORE") and info:   # tests only: what this rank's restore returned
+        with open(os.path.join(os.environ["V5_TEST_DUMP_RESTORE"], f"restore_rank{rank}.json"), "w") as f:
+            json.dump({"rollback": info.get("rollback"), "branch": info.get("branch"), "step": info["step"]}, f)
     step = info["step"] if info else 0
     tokens = info["tokens"] if info else 0
     if rank == 0:
@@ -314,6 +318,7 @@ def main(argv=None) -> int:
             sync()
             opt_s = time.monotonic() - t_opt
             step += 1
+            beat()                           # outside heartbeat for ckpt/supervisor.py (no-op unless it asks)
             tokens += a.global_batch * 32
             if a.step_sleep:
                 time.sleep(a.step_sleep)
@@ -355,6 +360,7 @@ def main(argv=None) -> int:
                 ck.save(step, ddp, optim, loader, probe, tokens, reason="interval")
                 last_save = time.monotonic()
 
+        beat(final=True)                     # the final save and wait() are not a hang (supervisor --heartbeat-s)
         ck.save(step, ddp, optim, loader, probe, tokens, reason="final")
         ok = ck.wait()
         if ck.any_fenced():

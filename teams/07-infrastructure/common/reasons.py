@@ -68,6 +68,14 @@ CAUSES = {
         auto="all Python stacks dumped to the job log; exit 75; Slurm restarts from the last checkpoint",
         you_do="read the stack dump in the job log (which rank, which call). Two in an hour pages (H-14)",
         alert="H-14"),
+    "heartbeat_stale": dict(
+        title="hang: heartbeat kill", severity="medium",
+        meaning="The trainer's heartbeat file was not touched within --heartbeat-s: a stopped process (SIGSTOP) or "
+                "native code holding the GIL, which the in-process watchdog cannot see.",
+        auto="the supervisor sent SIGKILL to the trainer's process group and restarted it from the last checkpoint; "
+             "HANGLOOP_N in a row with no new commit hold the job (78)",
+        you_do="look at the node (py-spy dump, dmesg, a stopped process); two in an hour pages (H-14)",
+        alert="H-14"),
     "crash": dict(
         title="crash: automatic retry", severity="low",
         meaning="The trainer died without saying why (see trainer_exit: 1 Python error, 137 killed/OOM, "
@@ -120,6 +128,19 @@ CAUSES = {
         auto="restore refused; the differences are listed in the job log",
         you_do="if the change is intended and approved, resubmit with TRAIN_EXTRA=--allow-env-change (it is "
                "logged); otherwise go back to the old image", alert="CK-06"),
+    "PinMissingError": dict(
+        title="tokenizer or dictionary hash not set: held", severity="high",
+        meaning="A production run (V5_PRODUCTION=1) started with TOKENIZER_SHA or DICTIONARY_SHA unset, so its "
+                "checkpoints could not be checked against the tokenizer later (#1524).",
+        auto="save and restore refused before the claim; nothing written",
+        you_do="set TOKENIZER_SHA and DICTIONARY_SHA to the full pinned sha256 values in the launch, then "
+               "resubmit", alert="CK-06"),
+    "PinFormatError": dict(
+        title="tokenizer or dictionary hash malformed: held", severity="high",
+        meaning="A production run (V5_PRODUCTION=1) set TOKENIZER_SHA or DICTIONARY_SHA to something that is not a "
+                "full sha256 (64 lowercase hex characters), e.g. the 8-character short form (#1697).",
+        auto="save and restore refused before the claim; nothing written",
+        you_do="use the full pinned value (not a short form) and resubmit", alert="CK-06"),
     "CheckpointError": dict(
         title="no usable checkpoint: held", severity="high",
         meaning="Every committed checkpoint failed its checks, or the requested step does not exist.",
