@@ -12,7 +12,7 @@ import torch
 
 NS_COEFFS = (3.4445, -4.7750, 2.0315)
 MUON = {"momentum": 0.95, "nesterov": True, "ns_steps": 5}
-# Router-balance arm A7 (#892): Sourav Dhar's row mask (sourav-dhar/era-v5-lab commit bb78dd5e). A row whose gradient
+# Router-balance arm A7 (#892): the idle-row mask (commit bb78dd5e). A row whose gradient
 # norm is at most this share of its matrix's largest row norm has no gradient signal.
 IDLE_ROW_REL = 1e-6
 
@@ -80,13 +80,31 @@ def _mask_mode(value):
     return "exact" if value == "exact" else bool(value)
 
 
+def with_gradient_signal(params):
+    """The parameters, in order, whose gradient is not None and, if dense, not all zero (#1904).
+
+    Same set as the per-matrix check p.grad.count_nonzero() == 0 it replaces: torch.any is True exactly when
+    count_nonzero() > 0, NaN included. The flags stay on the device and come back in one tolist() per device, so a
+    step waits for the GPU once per device, not once per matrix. Sparse gradients are kept unchecked, as before."""
+    present = [p for p in params if p.grad is not None]
+    dense = {}
+    for p in present:
+        if not p.grad.is_sparse:
+            dense.setdefault(p.grad.device, []).append(p)
+    idle = set()
+    for ps in dense.values():
+        flags = torch.stack([p.grad.any() for p in ps]).tolist()
+        idle.update(id(p) for p, flag in zip(ps, flags) if not flag)
+    return [p for p in present if id(p) not in idle]
+
+
 class Muon(torch.optim.Optimizer):
     def __init__(
         self, params, lr, momentum=0.95, nesterov=True, ns_steps=5, weight_decay=0.0,
         skip_zero_grad=False, mask_idle_rows=False, row_mask_params=None,
     ):
-        # skip_zero_grad (router-balance arm A6, from Udit Singhania's #919): an all-zero dense gradient is treated
-        # like a missing one. mask_idle_rows (arm A7, Sourav Dhar's bb78dd5e): rows without gradient signal keep
+        # skip_zero_grad (router-balance arm A6, from #919): an all-zero dense gradient is treated
+        # like a missing one. mask_idle_rows (arm A7, commit bb78dd5e): rows without gradient signal keep
         # their weights and momentum. Both off by default: the update is then exactly the one before.
         self.skip_zero_grad = bool(skip_zero_grad)
         # mask_idle_rows "exact" (arm A7x): only rows whose gradient is exactly zero count as idle (no threshold).
@@ -112,22 +130,15 @@ class Muon(torch.optim.Optimizer):
         # orthogonalised together in one batched Newton-Schulz call (far fewer kernel launches).
         for group in self.param_groups:
             by_shape = {}
-            for p in group["params"]:
-                # A fused MoE gives unselected experts dense zero gradients, not None.
-                # Skip before touching state: idle weights and existing momentum stay exact,
-                # and never-used parameters keep lazy state. No near-zero threshold.
-                if p.grad is None or (not p.grad.is_sparse and p.grad.count_nonzero() == 0):
-                    continue
-                # The momentum buffer exists before the A6 skip, so every matrix with a gradient has
-                # one: a checkpoint restore builds its target with an all-zero-gradient step, and
-                # without this the skipped matrices had no buffer and the restore refused (29 Nov).
-                # A new buffer is zeros, so the update is unchanged.
+            # A fused MoE gives unselected experts dense zero gradients, not None.
+            # Skip before touching state: idle weights and existing momentum stay exact,
+            # and never-used parameters keep lazy state. No near-zero threshold.
+            # #1904: one batched check per device, not one count_nonzero() host read per matrix. The A6 check
+            # (#919, skip_zero_grad) that followed the buffer creation could never be true after this one; removed.
+            for p in with_gradient_signal(group["params"]):
                 state = self.state[p]
                 if "buf" not in state:
                     state["buf"] = torch.zeros_like(p.grad)
-                # A6 (#919): the fused MoE gives unselected experts dense zero gradients, not None.
-                if self.skip_zero_grad and not p.grad.is_sparse and p.grad.count_nonzero() == 0:
-                    continue
                 masked = bool(self.mask_idle_rows) and (self._row_mask_ids is None or id(p) in self._row_mask_ids)
                 by_shape.setdefault((tuple(p.shape), p.dtype, masked), []).append(p)
             for (shape, _, masked), ps in by_shape.items():
@@ -249,7 +260,7 @@ def set_lr_scale(optimizer, scale):
 
 def uses_head_sgd(name, o):
     """The whole output head group (TSAI, 21 Nov: "the whole head group together ... don't split it"), when
-    optim.head_sgd is on. All output-head parameters live under head.* (Udit's convention, TSAI-approved)."""
+    optim.head_sgd is on. All output-head parameters live under head.* (Team 5's convention, TSAI-approved)."""
     return bool(o.get("head_sgd", False)) and name.startswith("head.")
 
 

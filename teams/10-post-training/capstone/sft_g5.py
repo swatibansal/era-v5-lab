@@ -53,6 +53,7 @@ TEAM10 = HERE.parent
 sys.path.insert(0, str(TEAM10 / "rl-loop"))
 sys.path.insert(0, str(HERE))
 import exposure_guard  # noqa: E402  rl-loop/exposure_guard.py
+import exposure_artifact  # noqa: E402  rl-loop/exposure_artifact.py
 from sft_limits import MAX_FILE_BYTES, MAX_RECORD_BYTES, MAX_RETAINED_TOKENS, SHARD_ROUTE, stream_sha256  # noqa: E402
 
 
@@ -110,8 +111,15 @@ class _ValidHead:
     def __init__(self, head, valid_vocab: int):
         self._head, self._valid = head, int(valid_vocab)
 
-    def __call__(self, h):
-        return self._head(h)[..., :self._valid]
+    def __call__(self, h, correction=None):
+        out = self._head(h) if correction is None else self._head(h, correction)     # a head with a dropped correction is given the one shared by every chunk
+        return out[..., :self._valid]
+
+    @property
+    def physical_vocab(self):
+        """The padded output width the head computes per position (the logits are cut to the valid vocabulary only afterwards)."""
+        v = getattr(self._head, "out_features", None)
+        return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
 
     def __getattr__(self, name):
         return getattr(self._head, name)
@@ -161,12 +169,51 @@ def apply_method(lm: nn.Module, method: str, args) -> dict:
     if method == "full":
         import router as g10_router  # noqa: PLC0415  rl-loop/router.py
         train_router = bool(getattr(args, "train_router", False))
-        for p in lm.parameters():
-            p.requires_grad_(True)
-        # the adapter froze the routers; full FT keeps them frozen unless --train-router asks (raises on no router)
-        frozen = [] if train_router else g10_router.freeze_router(lm)
-        return {"method": "full", "train_router": train_router, "frozen_router_params": frozen,
-                "trainable": sum(p.numel() for p in lm.parameters() if p.requires_grad)}
+        full_targets = getattr(args, "full_targets", None)
+        freeze_shared = bool(getattr(args, "freeze_shared_experts", False))
+        if full_targets is not None:
+            if train_router:
+                raise SystemExit("--train-router cannot be combined with --full-targets")
+            for p in lm.parameters():
+                p.requires_grad_(False)
+            matched_modules: list[str] = []
+            patterns = dtmask.TARGET_SETS[full_targets]
+            for mod_name, module in lm.named_modules():
+                if isinstance(module, nn.Linear) and dtmask.target_match(mod_name, patterns):
+                    module.weight.requires_grad_(True)
+                    if module.bias is not None:
+                        module.bias.requires_grad_(True)
+                    matched_modules.append(mod_name)
+            if not matched_modules:
+                raise ValueError(f"--full-targets {full_targets!r} matched 0 Linear modules")
+            frozen = g10_router.freeze_router(lm)
+        else:
+            for p in lm.parameters():
+                p.requires_grad_(True)
+            # the adapter froze the routers; full FT keeps them frozen unless --train-router asks (raises on no router)
+            frozen = [] if train_router else g10_router.freeze_router(lm)
+        frozen_shared: list[str] = []
+        if freeze_shared:
+            import hybrid_optim as ho  # noqa: PLC0415  capstone/hybrid_optim.py
+
+            for name, p in lm.named_parameters():
+                if ho.is_shared_expert_param(name, weights_only=False):
+                    p.requires_grad_(False)
+                    frozen_shared.append(name)
+            if not frozen_shared:
+                raise ValueError("--freeze-shared-experts matched 0 shared-expert parameters")
+        trainable = sum(p.numel() for p in lm.parameters() if p.requires_grad)
+        if trainable == 0:
+            raise ValueError("apply_method('full') left 0 trainable parameters")
+        info = {"method": "full", "train_router": train_router, "frozen_router_params": frozen,
+                "trainable": trainable}
+        if full_targets is not None:
+            info["full_targets"] = full_targets
+            info["target_modules"] = len(matched_modules)
+        if freeze_shared:
+            info["freeze_shared_experts"] = True
+            info["frozen_shared_params"] = len(frozen_shared)
+        return info
     if method == "markers":
         for p in lm.parameters():
             p.requires_grad_(False)
@@ -547,7 +594,7 @@ def marker_budget(marker_lr: float, multipliers: list[float], stats: dict) -> di
             "flag": "marker budget under the preregistered margin" if budget < need else None}
 
 
-def read_rows(path: Path, split: str, native=None) -> list[dict]:
+def read_rows(path: Path, split: str, native=None, require_split: bool = False) -> list[dict]:
     """Rows of a file, all of one split. With a native protocol (the bundle's codec pins and valid vocabulary) every row must be a valid
     sft-record-v1 record of exactly that dictionary and encoder with ids below the valid vocabulary (PT-010 validator), else the run
     stops before training; without one, a native record is refused (a legacy bundle's embedding does not match its ids)."""
@@ -559,6 +606,9 @@ def read_rows(path: Path, split: str, native=None) -> list[dict]:
                 if len(rows) > MAX_ROWS_PER_FILE:
                     raise SystemExit(f"{path}: more than {MAX_ROWS_PER_FILE} rows: this consumer holds a file's rows in memory (a bounded pilot); "
                                      "a larger source needs shard files with an index and a bounded shuffle, which is not wired here")
+    if require_split and any("split" not in r for r in rows):
+        raise SystemExit(f"{path}: the receipt binds no role to this file, so every row must name its own split ({split!r}); "
+                         f"{sum('split' not in r for r in rows)} rows do not")
     schema = [r.get("schema") == NATIVE_SCHEMA for r in rows]
     # a native record has no `split` of its own: the file named by --train/--eval is the membership. A split it does carry must agree.
     bad = [r["id"] for r, is_native in zip(rows, schema) if (r.get("split") != split if not (native is not None and is_native) else r.get("split", split) != split)]
@@ -599,7 +649,7 @@ def _derive_prompt_len(r: dict, path) -> int:
     return first
 
 
-def preflight_rows(path: Path, split: str) -> tuple[int, int]:
+def preflight_rows(path: Path, split: str, require_split: bool = False) -> tuple[int, int]:
     """Before the model is built: the file is inside the byte limit and every native row of it is inside the record limit, is a self-consistent
     sft-record-v1 record with a derivable generation prefix (codec pins are checked once the bundle's protocol exists), and the rows and tokens
     this consumer would hold are inside the pilot envelope. Legacy rows are left to read_rows. Returns (native rows, tokens) seen."""
@@ -614,6 +664,10 @@ def preflight_rows(path: Path, split: str) -> tuple[int, int]:
             if len(raw) > MAX_RECORD_BYTES:
                 raise SystemExit(f"{path}: a record of {len(raw)} bytes is over the {MAX_RECORD_BYTES}-byte record limit")
             r = json.loads(raw)
+            if "split" in r and r["split"] != split:
+                raise SystemExit(f"{path}: row {r.get('id')} is not split={split!r} (it names {r['split']!r}); this file is given as the {split!r} role")
+            if require_split and "split" not in r:
+                raise SystemExit(f"{path}: the receipt binds no role to this file, so row {r.get('id')} must name its own split ({split!r})")
             if r.get("schema") != NATIVE_SCHEMA:
                 continue
             nc = nc or _native_codec_module()
@@ -644,9 +698,52 @@ def _native_codec_module():
     return native_route.native_codec_module()
 
 
-def check_receipt(path: Path, native, block_size: int, files: dict) -> dict:
-    """The slice receipt (slice.json) the rows came with: its route, codec pins and length profile must be this run's, and each row file must
-    be the bytes it names. Returns what the consumer saw (the consumer receipt). Raises SystemExit naming the mismatch."""
+ROLES = ("train", "eval")
+
+
+def bind_roles(path: Path, files: dict) -> dict:
+    """The roles of a slice receipt checked against the files the run was given, before any model is built: each file is the one the receipt names
+    for exactly that role, the same artifact is never in both roles (same path, same bytes, or two directories sharing a basename), and the content
+    hash matches. A native-files receipt must bind every file to a role; an older receipt without a binding is usable only when every row names its
+    own split (`split_bound` False tells the row readers to require it). Returns what was validated, including the digests, so they are hashed once."""
+    rec = json.loads(Path(path).read_text(encoding="utf-8"))
+    entries, kind = rec.get("files") or {}, rec.get("kind")
+    unknown = sorted(set(files) - set(ROLES))
+    if unknown:
+        raise SystemExit(f"{path}: role {unknown[0]!r} is not one of {ROLES}")
+    names = {role: Path(f).name for role, f in files.items()}
+    if len({Path(f).resolve() for f in files.values()}) != len(files):
+        raise SystemExit(f"{path}: the same file is given in both roles ({names}): a file cannot be the training and the evaluation population")
+    if len(set(names.values())) != len(names):
+        raise SystemExit(f"{path}: ambiguous basenames {names}: a receipt names its files by basename, so two roles cannot share one")
+    digests = {role: stream_sha256(f) for role, f in files.items()}
+    if len(set(digests.values())) != len(digests):
+        raise SystemExit(f"{path}: the same content is given in both roles ({names}): a file cannot be the training and the evaluation population")
+    bound = {}
+    for role, file in files.items():
+        name = names[role]
+        want = (entries.get(name) or {})
+        if digests[role] != want.get("sha256"):
+            raise SystemExit(f"{file}: sha256 {digests[role]} is not the one the slice receipt names for {name} ({want.get('sha256')})")
+        split = want.get("split")
+        if kind == "native-files" and split not in ROLES:
+            raise SystemExit(f"{path}: the receipt binds no valid role to {name} (split {split!r}); regenerate it with the native-files writer")
+        if split is not None and split not in ROLES:
+            raise SystemExit(f"{path}: the receipt binds {name} to role {split!r}, which is not one of {ROLES}")
+        if split is not None and split != role:
+            raise SystemExit(f"{path}: the receipt binds {name} to the {split!r} role but it was given as the {role!r} role: the roles are swapped or mistaken")
+        if "roles" in rec and rec["roles"].get(role) != name:
+            raise SystemExit(f"{path}: the receipt names {rec['roles'].get(role)!r} for the {role!r} role, not {name}")
+        bound[role] = {"file": name, "sha256": digests[role], "role": role, "split_bound": split is not None}
+    if kind == "native-files" and (not isinstance(rec.get("roles"), dict) or set(rec["roles"]) != set(files)):
+        raise SystemExit(f"{path}: a native-files receipt must name the file of each role ({sorted(files)}) in `roles`; regenerate it")
+    return bound
+
+
+def check_receipt(path: Path, native, block_size: int, files: dict, bound: dict | None = None) -> dict:
+    """The slice receipt (slice.json) the rows came with: its route, codec pins and length profile must be this run's, each row file must be the
+    bytes it names, and each must be bound to the role it is given as (`bind_roles`, run earlier by the trainer so a swap fails before the model is
+    built). Returns what the consumer saw (the consumer receipt, which the resume identity includes), role bindings among it. Raises SystemExit."""
     rec = json.loads(Path(path).read_text(encoding="utf-8"))
     if native is None or rec.get("route") != "native":
         raise SystemExit(f"{path}: the slice receipt route is {rec.get('route')!r}; a receipt needs a native slice and a native adapter config")
@@ -655,15 +752,11 @@ def check_receipt(path: Path, native, block_size: int, files: dict) -> dict:
             raise SystemExit(f"{path}: slice codec {key} {(rec.get('codec') or {}).get(key)} is not this run's {want}")
     if not isinstance(rec.get("max_tokens"), int) or rec["max_tokens"] > block_size:
         raise SystemExit(f"{path}: slice length profile {rec.get('max_tokens')} is above the model's block size {block_size}")
-    seen = {}
-    for name, file in files.items():
-        sha = stream_sha256(file)
-        want = (rec.get("files") or {}).get(Path(file).name, {}).get("sha256")
-        if want != sha:
-            raise SystemExit(f"{file}: sha256 {sha} is not the one the slice receipt names for {Path(file).name} ({want})")
-        seen[name] = {"file": Path(file).name, "sha256": sha}
+    bound = bound or bind_roles(path, files)
+    seen = {role: {"file": b["file"], "sha256": b["sha256"], "role": b["role"]} for role, b in bound.items()}
     return {"slice_receipt_sha256": stream_sha256(path), "max_tokens": rec["max_tokens"],
-            "firewall_record_sha256": rec.get("firewall_record_sha256"), "codec": rec["codec"], "files": seen}
+            "firewall_record_sha256": rec.get("firewall_record_sha256"), "codec": rec["codec"], "files": seen,
+            "roles": {role: b["file"] for role, b in bound.items()}}
 
 
 def routing_probe(lm: nn.Module, rows: list[dict], device: str, micro_tokens: int) -> torch.Tensor | None:
@@ -722,6 +815,13 @@ _RESUME_FREE = ("out", "log_every", "save_every", "max_train_seconds", "optim_st
 # on the native route these name files whose bytes are bound by their own hash in the key (training rows, evaluation rows, held-out text and
 # its source map), so moving byte-identical files does not change the run; the legacy route keeps its key as it was
 _NATIVE_PATH_ARGS = ("train", "eval", "heldout", "heldout_sources")
+_RESUME_DEFAULT_OMIT = {
+    "muon_wd": 0.0,
+    "muon_ns_steps": 5,
+    "full_targets": None,
+    "freeze_shared_experts": False,
+    "shared_muon_lr": None,
+}
 
 
 def _file_sha(path) -> str | None:
@@ -738,7 +838,12 @@ def resume_key(args, spec: dict, base_model: nn.Module, native=None, receipt: di
         h.update(name.encode())
         h.update(t.detach().cpu().contiguous().reshape(-1).view(torch.uint8).numpy().tobytes())
     free = _RESUME_FREE + (_NATIVE_PATH_ARGS if native is not None else ())
-    return json.dumps({"args": {k: str(v) for k, v in sorted(vars(args).items()) if k not in free},
+    kept_args = {
+        k: str(v)
+        for k, v in sorted(vars(args).items())
+        if k not in free and not (k in _RESUME_DEFAULT_OMIT and v == _RESUME_DEFAULT_OMIT[k])
+    }
+    return json.dumps({"args": kept_args,
                        "train_sha256": stream_sha256(args.train),
                        "spec": spec, "base_state_sha256": h.hexdigest(),
                        **({"native": native.identity(), "receipt": receipt,
@@ -777,9 +882,10 @@ def _train(args) -> dict:
     random.seed(args.seed)
     torch.manual_seed(args.seed)
     device = args.device
+    bound = bind_roles(args.slice_receipt, {"train": args.train, "eval": args.eval}) if getattr(args, "slice_receipt", None) else None
     held = 0
     for path, split in ((args.train, "train"), (args.eval, "eval")):      # cheap row checks first: a bad file must not trigger a model load
-        held += preflight_rows(path, split)[1]
+        held += preflight_rows(path, split, bool(bound) and not bound[split]["split_bound"])[1]
         if held > MAX_RETAINED_TOKENS:
             raise SystemExit(f"{path}: the train and eval rows together are more than {MAX_RETAINED_TOKENS} tokens: this consumer holds every row in "
                              f"memory (a bounded pilot); {SHARD_ROUTE}")
@@ -792,11 +898,12 @@ def _train(args) -> dict:
     if native is not None and not getattr(args, "slice_receipt", None):
         raise SystemExit("native rows need --slice-receipt (the slice.json the rows came with): without it nothing binds their codec, length "
                          "profile and file bytes to this run")
-    train_rows = read_rows(args.train, "train", native)
-    eval_rows = read_rows(args.eval, "eval", native)
+    need = {role: bool(bound) and not bound[role]["split_bound"] for role in ROLES}
+    train_rows = read_rows(args.train, "train", native, need["train"])
+    eval_rows = read_rows(args.eval, "eval", native, need["eval"])
     receipt = None
     if getattr(args, "slice_receipt", None):
-        receipt = check_receipt(args.slice_receipt, native, bundle.spec["block_size"], {"train": args.train, "eval": args.eval})
+        receipt = check_receipt(args.slice_receipt, native, bundle.spec["block_size"], {"train": args.train, "eval": args.eval}, bound)
     # the inputs are validated first (the receipt's codec, length profile and file hashes), then they are part of the key; still before any forward
     run_key = resume_key(args, bundle.spec, lm, native, receipt) if save_every else None
     over = [r["id"] for r in train_rows + eval_rows if len(r["input_ids"]) > bundle.spec["block_size"]]
@@ -846,12 +953,21 @@ def _train(args) -> dict:
     marker_ids = [bundle.artifacts.tokenizer.token_to_id(render.T[n]) for n in MARKER_NAMES]
     if args.train_router and args.method != "full":
         raise SystemExit("--train-router applies to --method full only (LoRA, DT and markers never train the router)")
+    if getattr(args, "full_targets", None) is not None and args.method != "full":
+        raise SystemExit("--full-targets applies to --method full only")
+    if getattr(args, "freeze_shared_experts", False) and args.method != "full":
+        raise SystemExit("--freeze-shared-experts applies to --method full only")
+    if getattr(args, "shared_muon_lr", None) is not None:
+        if getattr(args, "optimizer", "adamw") != "hybrid_muon":
+            raise SystemExit("--shared-muon-lr requires --optimizer hybrid_muon")
+        if getattr(args, "freeze_shared_experts", False):
+            raise SystemExit("--shared-muon-lr cannot be combined with --freeze-shared-experts")
     method_info = apply_method(lm, args.method, args)
     marker_param = enable_head_rows(lm, marker_ids) if args.marker_rows else None
     if args.method == "markers" and marker_param is None:
         raise SystemExit("--method markers needs --marker-rows")
     if marker_param is not None:
-        if args.method == "full":
+        if args.method == "full" and getattr(args, "full_targets", None) is None:
             raise SystemExit("--marker-rows is a control for frozen methods; full FT already trains the head")
         if args.wd != 0:
             raise SystemExit("--marker-rows needs --wd 0")
@@ -883,11 +999,16 @@ def _train(args) -> dict:
     params = [p for p in lm.parameters() if p.requires_grad]
     import hybrid_optim as ho  # noqa: PLC0415  capstone/hybrid_optim.py
     opt_kind = getattr(args, "optimizer", "adamw")
+    import adamw_expert_warning as aew  # noqa: PLC0415  capstone/adamw_expert_warning.py (#1885)
+    aew.warn_if_adamw_on_experts(lm.named_parameters(), opt_kind)
     opt = ho.build_optimizer(
         lm.named_parameters(),
         kind=opt_kind,
         lr=args.lr,
         muon_lr=getattr(args, "muon_lr", 6e-3),
+        muon_wd=getattr(args, "muon_wd", 0.0),
+        muon_ns_steps=getattr(args, "muon_ns_steps", 5),
+        shared_muon_lr=getattr(args, "shared_muon_lr", None),
         wd=args.wd,
         betas=(0.9, 0.95),
         eps=1e-8,
@@ -903,8 +1024,12 @@ def _train(args) -> dict:
         watch_name, watch = "blocks.0.attn.q.lora_B", lm.blocks[0].attn.q.lora_B
     elif args.method == "markers":
         watch_name, watch = f"{ta.head_access(lm)['per_token_name']} (marker rows)", marker_param
-    else:
+    elif lm.blocks[0].attn.q.weight.requires_grad:
         watch_name, watch = "blocks.0.attn.q.weight", lm.blocks[0].attn.q.weight
+    else:
+        watch_name, watch = next(
+            (n, p) for n, p in lm.named_parameters() if p.requires_grad and p is not marker_param
+        )
     lm.train()
     rng = random.Random(args.seed)
     order: list[int] = []
@@ -928,10 +1053,14 @@ def _train(args) -> dict:
             st["dt_steps"] = [layer.current_step for _, layer in dtmask.masked_layers(lm)]
         if "writeback_step1" in report:
             st["writeback_step1"] = report["writeback_step1"]
-        if _EXPOSURE is not None:   # the ledger checkpoint and this state are made together; the state names it
-            _EXPOSURE.checkpoint(f"state{done}")
+        if _EXPOSURE is not None:   # V9-PT-001: capture is PURE. The ledger checkpoint is prepared once per save request (prepare_exposure), and this state names it
             st["exposure"] = _EXPOSURE.state()
         return st
+
+    def prepare_exposure(done: int) -> None:
+        """One ledger checkpoint per explicit model save, made BEFORE the state is captured so that the state names it (V9-PT-001)."""
+        if _EXPOSURE is not None:
+            _EXPOSURE.checkpoint(f"state{done}")
 
     def apply_trainer_state(st: dict) -> None:
         if args.method == "dt":  # each mask's schedule position sets alpha and is not a tensor of the model's state
@@ -966,6 +1095,8 @@ def _train(args) -> dict:
         if on_cuda:
             torch.cuda.set_rng_state(st["cuda_rng"], device)
         resumed = st
+    if resumed is None and _EXPOSURE is not None:
+        _EXPOSURE.restore(None)    # V6-PK-007: no saved state: the model is the origin; work completed but never saved leaves the accepted lineage
     if resumed is not None:
         start_step, prior_s, prior_peak = resumed["step"], resumed["elapsed_s"], resumed["peak_bytes"]
         report["resumed_from_step"] = start_step
@@ -1032,6 +1163,7 @@ def _train(args) -> dict:
                 and time.perf_counter() - cap_t0 > args.max_train_seconds
             if save_every and step + 1 < args.steps and (capped or (step + 1) % save_every == 0):
                 bench.sync(device)
+                prepare_exposure(step + 1)
                 if team7 is not None:
                     team7.save(step + 1, "time_cap" if capped else "interval", sum(r["targets"] for r in log))
                 else:
@@ -1041,6 +1173,8 @@ def _train(args) -> dict:
                                 "py_random": random.getstate(), "torch_rng": torch.get_rng_state(),
                                 **trainer_state(step + 1), **extra}, tmp)
                     os.replace(tmp, ckpt)
+                    if _EXPOSURE is not None:   # V9-PT-001: the local file is durable now: its ledger checkpoint becomes the accepted parent
+                        _EXPOSURE.confirm()
             if capped:
                 report["stopped_early"] = {"after_step": step + 1, "cap_seconds": args.max_train_seconds}
                 if team7 is not None:  # committed, not finished: Team 7's "run me again"
@@ -1108,8 +1242,26 @@ def _train(args) -> dict:
                                                               args.rl_seconds)
     report["after"] = post
     # save as a plain G5 state dict and reload into a fresh LanguageModel
+    final_ref = None
+    if _EXPOSURE is not None:   # V10-PT-002: one final snapshot reference, prepared after the last update. It is confirmed only once the exact model file is on disk
+        _EXPOSURE.checkpoint("final")
+        final_ref = _EXPOSURE.state()
+        report["final_exposure_ref"] = {k: final_ref[k] for k in ("checkpoint", "ledger_id")}
+    transform = {"method": args.method, "lora_merged": args.method == "lora", "dt_baked": args.method == "dt",
+                 "keep_masks_sha256": method_info.get("keep_masks", {}).get("sha256")}
+    native_identity = native.identity() if native is not None else None
+
+    def bind_final(artifact: Path, kind: str, digest: str, **publication) -> None:
+        """Write the versioned sidecar that ties `digest` to the final snapshot reference (no sidecar when the budget is off)."""
+        if final_ref is not None:
+            exposure_artifact.write(artifact, kind, digest, final_ref, transform={**transform, **publication}, native=native_identity,
+                                    steps=len(log))
+
     sha = save_state(lm, out / "model.safetensors", {"g10": "capstone sft " + args.method,
                                                        "adapter_status": result.status})
+    bind_final(out / "model.safetensors", "plain_safetensors", sha)
+    if _EXPOSURE is not None:   # the model file and its reference are both on disk: this snapshot is the accepted parent
+        _EXPOSURE.confirm()
     from safetensors.torch import load_file
 
     fresh = type(lm)(bundle.spec, bundle.artifacts.bytes, bundle.artifacts.lengths)
@@ -1144,10 +1296,15 @@ def _train(args) -> dict:
             seed=args.seed,
             reason=f"sft_{args.method}",
         )
+        t7 = report["team7_checkpoint"]
+        bind_final(Path(t7["export_path"]), "team7_final_export", t7["export_sha256"],
+                   team7={"run_id": t7["run_id"], "step": t7["step"], "remote_url": t7["remote_url"]})
     if args.keep_weights_dir:  # default off: save this arm's plain weights as a Team 7 run folder for Team 9's reader
         import keep_weights  # noqa: PLC0415
         report["kept_weights"] = keep_weights.save_run_folder(lm, args.keep_weights_dir, args.keep_run_id, step=len(log),
                                                               probe_fn=keep_weights.team5_probe)
+        kept = report["kept_weights"]
+        bind_final(Path(kept["run_dir"]), "kept_run_folder", kept["manifest_sha256"], state_digest=kept.get("state_digest"), step=kept["step"])
     report["log"] = log
     if log:
         report["first_loss"], report["last_loss"] = log[0]["loss"], log[-1]["loss"]
@@ -1236,6 +1393,17 @@ def _torch_reads_absent_optim_state() -> bool:
     return True
 
 
+def _trainer_identity(st: dict) -> str:
+    """The hash of what the next update depends on, taken from a captured trainer state (all of it but elapsed time and peak memory).
+
+    The guard's confirmed parent is left out. It names the live ledger's last published save, which moves on after this snapshot is
+    published, so it is not a property of the snapshot. The snapshot's own checkpoint, ledger id and budget declaration stay in."""
+    live = {k: v for k, v in st.items() if k not in ("elapsed_s", "peak_bytes")}
+    if isinstance(live.get("exposure"), dict):
+        live["exposure"] = {k: v for k, v in live["exposure"].items() if k != "parent"}
+    return hashlib.sha256(json.dumps(live, sort_keys=True).encode()).hexdigest()
+
+
 def _never_updated(optim) -> int:
     """Parameters without state in an optimizer that holds state for others (an expert idle under Muon)."""
     if not optim.state:
@@ -1297,6 +1465,7 @@ class _Team7Resume:
             config_path=str(args.adapter_config), verify_mode="full", frozen_keys=tuple(frozen_keys),
             code_paths=tuple(sorted({str(c.resolve()) for c in code})))
         self.saved_steps: list[int] = []
+        self._ledger_ck: dict[int, str] = {}
         self._step, self._loaded = 0, None  # the update the loader state belongs to; the state a restore applied
 
     # ---- Team 7's loader contract
@@ -1319,8 +1488,7 @@ class _Team7Resume:
         state (all of it but elapsed time and peak memory). Team 7 compares both after a restore, so a state that was
         loaded but not applied is refused."""
         st = self.capture(self._step)
-        live = {k: v for k, v in st.items() if k not in ("elapsed_s", "peak_bytes")}
-        trainer = hashlib.sha256(json.dumps(live, sort_keys=True).encode()).hexdigest()  # before the order grows
+        trainer = _trainer_identity(st)  # before the order grows
         rng = random.Random()
         rng.setstate(st["rng"])
         order = st["order"]
@@ -1355,6 +1523,10 @@ class _Team7Resume:
         if not self.ck.wait():
             self._stop(self.ckpt.EXIT_FATAL if self.ck.fenced else self.ckpt.EXIT_RETRY,
                        f"Team 7 commit failed for run id {self.run_id} at step {self.saved_steps[-1]}")
+        if _EXPOSURE is not None and self.saved_steps and _EXPOSURE.prepared():   # V9-PT-001: the commit is acknowledged: confirm the newest save's ledger checkpoint
+            ck = self._ledger_ck.get(self.saved_steps[-1])
+            if ck is not None and ck in _EXPOSURE.prepared():
+                _EXPOSURE.confirm(ck)
 
     def save(self, step: int, reason: str, tokens: int) -> None:
         self._check_commit()  # the previous upload runs in the background: stop if it did not commit
@@ -1372,6 +1544,8 @@ class _Team7Resume:
             self._stop(self.ckpt.EXIT_FATAL, f"Team 7 save refused at step {step} ({type(e).__name__}): {e}")
         if saved:
             self.saved_steps.append(step)
+            if _EXPOSURE is not None and _EXPOSURE.prepared():
+                self._ledger_ck[step] = _EXPOSURE.prepared()[-1]   # the ledger checkpoint this save carries; confirmed once the commit is acknowledged
         elif reason == "time_cap":  # stopping here would lose the work since the last commit
             self._stop(self.ckpt.EXIT_FATAL, f"Team 7 skipped the save at the time cap (step {step}, local disk short): "
                                              "the work since the last commit is not saved")
@@ -1476,6 +1650,11 @@ def parse_args(argv=None):
     p.add_argument("--marker-rows", action="store_true")
     p.add_argument("--train-router", action="store_true",
                    help="full only: also train the MoE router weights (default: frozen, as in LoRA and DT)")
+    p.add_argument("--full-targets", default=None,
+                   choices=sorted(k for k in dtmask.TARGET_SETS if k.startswith("g5_")),
+                   help="full only: restrict trainable Linear matrices to a named G5 target set (e.g. g5_mlp or g5_routed_mlp)")
+    p.add_argument("--freeze-shared-experts", action="store_true",
+                   help="full only: freeze every MoE shared-expert parameter (blocks.*.moe.shared.*)")
     p.add_argument("--log-routing", action="store_true",
                    help="record per-layer routing on the eval probe before and after training (default off)")
     p.add_argument("--routing-rows", type=int, default=8, help="eval rows (first by id) for --log-routing")
@@ -1488,6 +1667,10 @@ def parse_args(argv=None):
     p.add_argument("--optimizer", default="adamw", choices=("adamw", "hybrid_muon"),
                    help="optimizer: adamw (default for dry run 2 parity) or shape-based hybrid_muon (TSAI 28 Nov)")
     p.add_argument("--muon-lr", type=float, default=6e-3, help="Muon peak lr when --optimizer hybrid_muon")
+    p.add_argument("--muon-wd", type=float, default=0.0, help="Decoupled Muon weight decay when --optimizer hybrid_muon")
+    p.add_argument("--muon-ns-steps", type=int, default=5, help="Newton-Schulz iterations when --optimizer hybrid_muon")
+    p.add_argument("--shared-muon-lr", type=float, default=None,
+                   help="optional Muon peak lr for MoE shared-expert 2D matrices when --optimizer hybrid_muon (zero extra state)")
     p.add_argument("--dt-gate-optim", default="adamw", choices=("shape", "adamw"),
                    help="for DT under hybrid_muon: shape routes 2D gates to Muon; adamw keeps gates on AdamW")
     p.add_argument("--optim-state-out", type=Path, default=None,

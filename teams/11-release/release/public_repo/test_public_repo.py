@@ -100,6 +100,34 @@ def test_a_kept_package_does_not_hide_its_modules_that_stay_out():
             "perfkit.bench": [bench], "perfkit.timer": [PKG_KEPT[2]]}
 
 
+NS_USERS = {"a.py": "from timing import bench as b\n", "b.py": "from timing.chunked import mix\n",
+            "c.py": "import timing.chunked\n", "d.py": "from .timing import bench\n", "e.py": "import timing\n"}
+NS_CODE = ["teams/04-k/src/timing/bench.py", "teams/04-k/src/timing/chunked.py"]
+
+
+def test_a_folder_without_init_is_a_module_too():
+    with tempfile.TemporaryDirectory() as d:
+        users = sorted("teams/04-k/src/" + f for f in NS_USERS)
+        files = users + NS_CODE
+        for f in files:
+            os.makedirs(os.path.dirname(os.path.join(d, f)), exist_ok=True)
+            with open(os.path.join(d, f), "w") as h:
+                h.write(NS_USERS.get(f.rsplit("/", 1)[1], "") if f in users else "")
+        assert pr.folders(files) == {"src": ["teams/04-k/src"], "timing": ["teams/04-k/src/timing"]}
+        assert pr.imports_out(d, users, files) == [
+            "teams/04-k/src/a.py line 1 imports timing.bench", "teams/04-k/src/b.py line 1 imports timing.chunked",
+            "teams/04-k/src/c.py line 1 imports timing.chunked", "teams/04-k/src/d.py line 1 imports .timing.bench",
+            "teams/04-k/src/e.py line 1 imports timing"]
+        assert pr.imports_out(d, users + NS_CODE[:1], files) == [
+            "teams/04-k/src/b.py line 1 imports timing.chunked", "teams/04-k/src/c.py line 1 imports timing.chunked"]
+        assert pr.imports_out(d, files, files) == []
+        module = "teams/04-k/lib/timing.py"  # a module of the same name comes first, as in Python
+        os.makedirs(os.path.join(d, "teams/04-k/lib"))
+        open(os.path.join(d, module), "w").close()
+        assert pr.imports_out(d, users + [module], files + [module]) == [
+            "teams/04-k/src/d.py line 1 imports .timing.bench"]
+
+
 def test_scan_finds_each_kind():
     with tempfile.TemporaryDirectory() as d:
         bad = {"mail.txt": "a.person" + "@" + "mail.com", "key.txt": "one\n" + "AKIA" + "A" * 16,
@@ -146,6 +174,31 @@ def test_a_short_model_name_is_found_unless_the_layout_lists_the_file():
         assert pr.hardware(d, files, files) == [f"{files[-2]} line 2"]  # a full name is found in a listed file too
         assert pr.hardware(d, files[-1:], ["gone.txt"]) == ["gone.txt is listed for a short word and does not go in"]
         assert pr.hardware(d, []) == []
+
+
+def test_a_binary_file_with_a_hardware_name_by_chance_goes_in_only_by_name_and_sha256():
+    with tempfile.TemporaryDirectory() as d:
+        files = {"t.npz": b"PK\0\0" + MODELS[0].encode() + b"\0", "u.txt": ("one\n" + MODELS[0]).encode()}
+        for f, data in files.items():
+            with open(os.path.join(d, f), "wb") as h:
+                h.write(data)
+        kept, good = sorted(files), hashlib.sha256(files["t.npz"]).hexdigest()
+        assert pr.hardware(d, kept) == ["t.npz line 1", "u.txt line 2"]
+        assert pr.hardware(d, kept, (), {"t.npz": good}) == ["u.txt line 2"]
+        assert pr.hardware(d, kept, (), {"t.npz": "0" * 64}) == ["t.npz does not have the sha256 of the layout", "u.txt line 2"]
+        u = hashlib.sha256(files["u.txt"]).hexdigest()
+        assert pr.hardware(d, ["u.txt"], (), {"u.txt": u}) == ["u.txt is allowed and is not a binary file"]
+        assert pr.hardware(d, ["u.txt"], (), {"t.npz": good}) == ["t.npz is allowed and does not go in", "u.txt line 2"]
+
+
+def test_the_files_allowed_for_a_hardware_name_by_chance_have_the_sha256_of_the_layout():
+    root = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(pr.__file__)), *[".."] * 4))
+    with open(os.path.join(os.path.dirname(os.path.abspath(pr.__file__)), "layout.json"), encoding="utf-8") as h:
+        allow = json.load(h).get("allow_hardware", {})
+    for f, sha in allow.items():
+        assert f.endswith(".npz"), f
+        with open(os.path.join(root, f), "rb") as h:
+            assert hashlib.sha256(h.read()).hexdigest() == sha, f
 
 
 def test_held_back_files_are_found_by_path_and_by_code():

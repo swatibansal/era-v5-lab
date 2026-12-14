@@ -12,6 +12,7 @@ import itertools
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -159,6 +160,32 @@ class SkipTests(unittest.TestCase):
             from ckpt.ckpt import CheckpointError
             with self.assertRaisesRegex(CheckpointError, "add_skip"):
                 CheckpointProgress(NoSkip(), "identity", "run").add_skip(1)
+
+
+class LoaderErrorTests(unittest.TestCase):
+    """#1872: the loader errors that a retry raises again at the same batch, which the trainer holds on (exit 78)."""
+
+    def test_the_held_errors_are_team_6s_classes_and_each_has_a_cause(self):
+        team6, team7 = TEAM.parent / "06-performance", TEAM.parent / "07-infrastructure"
+        with patch.object(sys, "path", [str(team7), str(team6), *sys.path]):
+            from common.reasons import CAUSES
+            from dataio.mixture import loader as team6_loader
+            errors = mixture_source.loader_errors()
+        self.assertEqual(errors, (team6_loader.CapReached, team6_loader.ShareOutOfBounds))
+        for error in errors:  # the trainer's exit note names the class; Team 7's wrapper looks that name up
+            self.assertIn(error.__name__, CAUSES)
+
+    def test_they_are_found_before_the_loader_is_built(self):
+        # A new process, where load_loader has not put Team 6's folder on sys.path (Team 6's review of #1905).
+        code = ("import sys; sys.path.insert(0, sys.argv[1]); from week2 import mixture_source; "
+                "print(*(error.__name__ for error in mixture_source.loader_errors()))")
+        env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+        done = subprocess.run([sys.executable, "-c", code, str(TEAM / "harness")], capture_output=True, text=True, env=env)
+        self.assertEqual((done.returncode, done.stdout.split()), (0, ["CapReached", "ShareOutOfBounds"]), done.stderr)
+
+    def test_without_team_6s_loader_nothing_is_added(self):
+        with patch.dict(sys.modules, {"dataio": None, "dataio.mixture": None}):
+            self.assertEqual(mixture_source.loader_errors(), ())
 
 
 class TrainerTests(unittest.TestCase):
@@ -321,6 +348,40 @@ class LeakCheckTests(unittest.TestCase):
                     train_week2.main()
                 self.assertEqual(failure.exception.code, 2)
                 self.assertIn(words, err.getvalue())
+
+    def test_v7_a_loader_pad_id_that_differs_from_the_trainers_is_refused_at_start(self):
+        cfg, byte_rows, _ = fixture()
+        cfg["model"].update(ke_max_pos=byte_rows.shape[1], mtp_weight=0.0)
+        cfg["run"]["pack"] = True
+        artifacts = SimpleNamespace(
+            bytes=byte_rows, lengths=np.ones(len(byte_rows), dtype=np.int16), pos_dim=byte_rows.shape[1],
+            bos_id=BOS, pad_id=PAD, encode=lambda text: [2], identity=lambda: {}, normalize_input=False,
+        )
+
+        class OtherPad(StandInLoader):
+            pad = PAD + 1                    # the loader pads with another id than the trainer's artifacts
+        with TemporaryDirectory() as temp:
+            held = Path(temp) / "heldout_v1.jsonl"
+            held.write_text('{"text":"bbbb"}\n', encoding="utf8")
+            base = ["t", "--config", "c", "--tokenizer", "t", "--byte-table", "b", "--heldout-data", str(held), "--eval-batch-tokens", "64",
+                    "--out", "o", "--smoke", "--mixture-config", "m"]
+            with (
+                patch.object(sys, "argv", base),
+                patch.object(train_week2, "load_runtime", return_value=cfg),
+                patch.object(train_week2, "Artifacts", return_value=artifacts),
+                patch.object(mixture_source, "load_loader", side_effect=lambda path, **kw: OtherPad(1, 8)),
+                patch("sys.stderr", new_callable=io.StringIO) as err,
+                self.assertRaises(SystemExit) as failure,
+            ):
+                train_week2.main()
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn("pads rows with id", err.getvalue())
+
+    def test_v7_the_adapter_reports_the_loaders_pad_id(self):
+        class WithPad(StandInLoader):
+            pad = 7
+        self.assertEqual(mixture_source.MixtureStream(WithPad(1, 8), 1, 8).pad_id(), 7)
+        self.assertIsNone(mixture_source.MixtureStream(StandInLoader(1, 8), 1, 8).pad_id())
 
 
 @unittest.skipUnless(os.environ.get("G6_MIXTURE_CONFIG"), "set G6_MIXTURE_CONFIG to run on Team 6's real loader")
